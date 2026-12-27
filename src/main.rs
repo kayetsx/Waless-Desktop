@@ -11,7 +11,16 @@ mod ui;
 mod video;
 mod wa;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    if let Err(problem) = start() {
+        eprintln!("{problem}");
+        // There is no window yet that could say so.
+        tray::alarm(&format!("Waless could not start: {problem}"));
+        std::process::exit(1);
+    }
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--probe") {
         return probe();
     }

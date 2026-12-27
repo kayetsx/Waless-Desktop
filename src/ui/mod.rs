@@ -4,6 +4,7 @@ mod icon;
 mod keys;
 mod menu;
 mod moving;
+mod news;
 mod settings;
 mod smooth;
 mod stickers;
@@ -34,6 +35,8 @@ use crate::giphy;
 use crate::wa::{self, Order, Update};
 
 const PAGE: u32 = 50;
+/// From this many unread messages on, a group offers to show only what matters.
+const BUSY: u32 = 30;
 /// The widest a picture is drawn in a chat, and in the full view.
 const SMALL: u32 = 320;
 const LARGE: u32 = 1600;
@@ -69,6 +72,8 @@ enum Filter {
     Unread,
     Favorites,
     Groups,
+    /// Chats where someone waits for an answer.
+    Waiting,
     /// One of my own lists, by its id.
     List(String),
 }
@@ -114,6 +119,12 @@ struct App {
     attached: Vec<(File, Option<Handle>)>,
     /// The menu behind the +, while it is open.
     adding: Option<attach::Page>,
+    /// Showing what is new in this version.
+    news: bool,
+    /// Busy groups that were opened, and since when they had not been read.
+    missed: HashMap<String, i64>,
+    /// Showing only what matters of those messages.
+    catching: bool,
     /// The sticker and emoji panel, while it is open.
     panel: Option<stickers::Panel>,
     /// Chats whose lost pictures my phone was already asked for.
@@ -198,6 +209,11 @@ enum Msg {
     Shortcut(keys::Do),
     Attached(Attached),
     Adding(attach::Msg),
+    News(bool),
+    /// Show only what matters of the messages I missed, or everything again.
+    Catching(bool),
+    /// I have caught up with this group.
+    Caught,
     /// Put the cursor in the message box.
     Write,
     /// A photo went out of view.
@@ -246,19 +262,23 @@ fn use_emoji(own: &std::path::Path) {
     db.push_face_info(iced::advanced::graphics::text::cosmic_text::fontdb::FaceInfo { source: face.source, index: face.index, ..old });
 }
 
+fn look(app: &App) -> Theme {
+    let c = app.settings.theme.colors();
+    let palette = iced::theme::Palette { background: c.background, text: c.text, primary: c.accent, ..Theme::Dark.palette() };
+    Theme::custom_with_fn(app.settings.theme.name.clone(), palette, move |palette| {
+        let mut all = iced::theme::palette::Extended::generate(palette);
+        // Scrollbars: iced's own shades turn greenish on dark themes.
+        all.background.weak.color = Color::TRANSPARENT;
+        all.background.strongest.color = c.text.scale_alpha(0.25);
+        all
+    })
+}
+
 pub fn run() -> iced::Result {
     use_emoji(&data_dir().join("emoji.ttf"));
     iced::application(boot, update, view)
         .title("Waless")
-        .theme(|app: &App| {
-            let c = app.settings.theme.colors();
-            Theme::custom(app.settings.theme.name.clone(), iced::theme::Palette {
-                background: c.background,
-                text: c.text,
-                primary: c.accent,
-                ..Theme::Dark.palette()
-            })
-        })
+        .theme(look)
         .scale_factor(|app: &App| f32::from(app.settings.size) / 100.0)
         .subscription(subscription)
         .default_font(Font::with_name("Segoe UI"))
@@ -275,6 +295,7 @@ pub fn run() -> iced::Result {
 fn boot() -> (App, Task<Msg>) {
     let mut app = new(Store::open(&data_dir()).expect("main opened this database a moment ago"), Settings::load(&data_dir()));
     let _ = std::fs::remove_dir_all(media::gifs_dir());
+    app.news = app.settings.seen != news::VERSION;
     app.reload();
     if demo() && let Some(first) = app.chats.first() {
         let open = Msg::Open(first.clone());
@@ -310,6 +331,9 @@ fn new(store: Store, settings: Settings) -> App {
         drafts: HashMap::new(),
         attached: Vec::new(),
         adding: None,
+        news: false,
+        missed: HashMap::new(),
+        catching: false,
         panel: None,
         recovered: HashSet::new(),
         expanded: HashSet::new(),
@@ -402,7 +426,11 @@ impl App {
         if let Some(fresh) = self.chats.iter().find(|c| c.jid == open.jid) {
             *open = fresh.clone();
         }
-        self.messages = self.store.messages(&open.jid, self.limit).unwrap_or_default();
+        self.messages = match self.missed.get(&open.jid).filter(|_| self.catching) {
+            Some(since) => self.store.catch_up(&open.jid, *since),
+            None => self.store.messages(&open.jid, self.limit),
+        }
+        .unwrap_or_default();
         self.pinned = self.store.pinned(&open.jid);
         self.mark_read();
     }
@@ -447,7 +475,7 @@ impl App {
         }
         let cached = if matches!(pic, Pic::Gif { .. }) { Cached::Yes } else { pic.cached() }; // `load` gets those
         match cached {
-            Cached::Yes if matches!(pic, Pic::Video { .. }) => {
+            Cached::Yes if matches!(pic, Pic::Video { .. } | Pic::File { .. }) => {
                 if std::process::Command::new("explorer").arg(pic.path()).spawn().is_err() {
                     self.failed.insert(pic);
                 }
@@ -668,10 +696,10 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             return to_end();
         }
         Msg::SetArchived(chat, on) => {
-            app.order(Order::Archive(chat, on));
+            app.ask(Order::Archive(chat, on));
         }
         Msg::SetPinned(chat, on) => {
-            app.order(Order::Pin(chat, on));
+            app.ask(Order::Pin(chat, on));
         }
         Msg::Panel(msg) => return stickers::update(app, msg),
         Msg::Actions(msg) => return actions::update(app, msg),
@@ -730,6 +758,27 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             }
         }
         Msg::Write => return write(),
+        Msg::News(show) => {
+            app.news = show;
+            if !show && app.settings.seen != news::VERSION {
+                app.settings.seen = news::VERSION.into();
+                if let Err(problem) = app.settings.save(&data_dir()) {
+                    app.notice = format!("Could not save settings: {problem}");
+                }
+            }
+        }
+        Msg::Catching(on) => {
+            app.catching = on;
+            app.reload();
+            return Task::batch([to_end(), write()]);
+        }
+        Msg::Caught => {
+            if let Some(open) = &app.open {
+                app.missed.remove(&open.jid);
+            }
+            app.catching = false;
+            app.reload();
+        }
         Msg::Adding(msg) => return attach::update(app, msg),
         Msg::Rest(pic) => {
             app.playing.remove(&pic);
@@ -783,6 +832,12 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Open(chat) => {
             app.leave();
             (app.draft, app.attached) = app.drafts.remove(&chat.jid).unwrap_or_default();
+            // Before the chat counts as read.
+            app.catching = false;
+            if chat.group && chat.unread >= BUSY {
+                let since = app.store.unread_since(&chat.jid, chat.unread);
+                app.missed.entry(chat.jid.clone()).or_insert(since);
+            }
             app.open = Some(chat);
             app.forget_pictures();
             app.limit = PAGE;
@@ -843,6 +898,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Settings(msg) => {
             if matches!(msg, settings::Msg::LogOut) {
                 app.order(Order::LogOut);
+            }
+            if matches!(msg, settings::Msg::News) {
+                app.news = true;
             }
             if let Some(page) = &mut app.page {
                 page.update(&mut app.settings, msg);
@@ -924,6 +982,7 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             // The next account must not write into this one's chats.
             app.leave();
             app.drafts.clear();
+            app.missed.clear();
             app.poster = None;
             app.stop(if confirmed {
                 "You are logged out. Scan a new QR code to continue.".into()
@@ -957,6 +1016,9 @@ fn view(app: &App) -> Element<'_, Msg> {
 }
 
 fn screen(app: &App) -> Element<'_, Msg> {
+    if app.news {
+        return stack![window_view(app), news::view(app.settings.theme.colors())].into();
+    }
     if let Some(story) = &app.story {
         return story::view(app, story);
     }
@@ -1154,8 +1216,17 @@ fn when(time: i64) -> String {
     }
 }
 
+/// Whether someone waits in this chat: `Some(true)` when it is me who waits, `Some(false)` when it is them.
+fn waits(chat: &Chat, now: i64) -> Option<bool> {
+    let age = now - chat.time;
+    let talk = !chat.group && !chat.archived && !chat.settled && !chat.last.is_empty() && !chat.name.ends_with(" (You)");
+    // Older than two weeks is over, and nobody has to answer within the hour.
+    (talk && age < 14 * 86_400 && (!chat.mine || age > 3600)).then_some(chat.mine)
+}
+
 fn visible<'a>(chats: &'a [Chat], lists: &[List], search: &str, filter: &Filter, archived: bool) -> Vec<&'a Chat> {
     let search = search.trim().to_lowercase();
+    let now = jiff::Timestamp::now().as_second();
     chats
         .iter()
         .filter(|chat| {
@@ -1169,6 +1240,7 @@ fn visible<'a>(chats: &'a [Chat], lists: &[List], search: &str, filter: &Filter,
                     Filter::Unread => chat.unread > 0 || chat.marked,
                     Filter::Favorites => chat.favorite,
                     Filter::Groups => chat.group,
+                    Filter::Waiting => waits(chat, now).is_some(),
                     Filter::List(id) => lists.iter().any(|list| list.id == *id && list.chats.contains(&chat.jid)),
                 }
         })
@@ -1290,12 +1362,14 @@ fn side(app: &App, c: Colors) -> Element<'_, Msg> {
                 side: text_input::Side::Left,
             }));
             if !app.archive {
+                let now = jiff::Timestamp::now().as_second();
                 let count = |groups: bool| app.chats.iter().filter(|chat| !chat.archived && !chat.community && (chat.unread > 0 || chat.marked) && (chat.group || !groups)).count();
                 let label = |name: &str, n: usize| if n > 0 { format!("{name} {n}") } else { name.to_string() };
                 let choice = |name: String, filter: Filter| pill(name, app.filter == filter, c, Msg::Filter(filter));
                 let mut pills = vec![
                     choice("All".into(), Filter::All),
                     choice(label("Unread", count(false)), Filter::Unread),
+                    choice(label("Waiting", app.chats.iter().filter(|chat| waits(chat, now) == Some(false)).count()), Filter::Waiting),
                     choice("Favorites".into(), Filter::Favorites),
                     choice(label("Groups", count(true)), Filter::Groups),
                 ];
@@ -1375,7 +1449,19 @@ fn chat_rows(app: &App, c: Colors) -> Element<'_, Msg> {
     let new: Vec<_> = app.contacts.iter().filter(|person| !shown.iter().any(|chat| chat.jid == person.jid)).collect();
     if shown.is_empty() && new.is_empty() {
         let none = app.chats.is_empty() && !searching;
-        return rows.push(note(if none { "Your chats will appear here. The first time can take a few minutes." } else { "No chats match." })).into();
+        return rows.push(note(if none { "Your chats will appear here. The first time can take a few minutes." } else if app.filter == Filter::Waiting && !searching { "Nobody is waiting for an answer." } else { "No chats match." })).into();
+    }
+    if app.filter == Filter::Waiting && !searching {
+        // Whoever has waited longest comes first.
+        let (mut me, mut them): (Vec<_>, Vec<_>) = shown.into_iter().partition(|chat| chat.mine);
+        for (title, list) in [("You have not answered", &mut them), ("They have not answered", &mut me)] {
+            if !list.is_empty() {
+                list.sort_by_key(|chat| chat.time);
+                rows = rows.push(container(text(title).size(13).color(c.accent)).padding([10, 12]));
+                rows = rows.extend(list.iter().map(|chat| chat_row(app, chat, c)));
+            }
+        }
+        return rows.into();
     }
     rows = rows.extend(shown.into_iter().map(|chat| chat_row(app, chat, c)));
     if !new.is_empty() {
@@ -1476,7 +1562,7 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     }
 
     let mut lines = column![].spacing(6).padding([12, 24]);
-    if app.messages.len() as u32 == app.limit {
+    if app.messages.len() as u32 == app.limit && !app.catching {
         lines = lines.push(container(pill("Show older messages", false, c, Msg::Older)).center_x(Fill));
     }
     let mut before: Option<(&Message, String)> = None;
@@ -1492,11 +1578,17 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
         before = Some((m, today));
     }
     if app.messages.is_empty() {
-        lines = lines.push(container(text("No messages yet.").color(c.text.scale_alpha(0.75))).center_x(Fill).padding(24));
+        lines = lines.push(container(text(if app.catching { "Nothing here mentions you, and there are no links, files or polls." } else { "No messages yet." }).color(c.text.scale_alpha(0.75))).center_x(Fill).padding(24));
     }
     let mut body = column![container(header).padding(10).width(Fill).style(fill(c.panel, 0.0))].width(Fill);
     if let Some(m) = &app.pinned {
         body = body.push(actions::pinned(m, c));
+    }
+    if app.missed.contains_key(&chat.jid) {
+        let words = if app.catching { "Mentions, answers to you, links, files, polls and popular messages" } else { "You missed a lot here." };
+        let show = if app.catching { labeled(icon::CHATS, "Show all", false, c, Msg::Catching(false)) } else { labeled(icon::CATCH_UP, "Only what matters", true, c, Msg::Catching(true)) };
+        let bar = row![one_line(words, 13.0), show, labeled(icon::CLOSE, "Done", false, c, Msg::Caught)].spacing(8).align_y(Center);
+        body = body.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
     }
     // A click beside the messages goes on writing.
     let talk = mouse_area(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill))).on_press(Msg::Write);
@@ -1575,11 +1667,11 @@ fn photo<'a>(app: &App, pic: Pic, c: Colors) -> Element<'a, Msg> {
 }
 
 /// A button that downloads a video once, then opens it in the PC's player.
-fn video<'a>(app: &App, pic: Pic, c: Colors) -> Element<'a, Msg> {
+fn video<'a>(app: &App, pic: Pic, name: &'a str, c: Colors) -> Element<'a, Msg> {
     if app.asked.contains(&pic) {
         return container(text("Downloading...").size(13)).center_x(200).padding(24).into();
     }
-    let label = if app.failed.contains(&pic) { "Could not open. Try again" } else { "Play video" };
+    let label = if app.failed.contains(&pic) { "Could not open. Try again" } else { name };
     labeled(icon::PLAY, label, false, c, Msg::Need { pic, fetch: true })
 }
 
@@ -1624,7 +1716,11 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
         Kind::Sticker => picture(app, pic, Size::new(150.0, 150.0), true),
         Kind::Photo => photo(app, pic, c),
         Kind::Video if is_gif => gif(app, Pic::Loop { chat: chat.into(), id: m.id.clone() }),
-        Kind::Video => video(app, Pic::Video { chat: chat.into(), id: m.id.clone() }, c),
+        Kind::Video => video(app, Pic::Video { chat: chat.into(), id: m.id.clone() }, "Play video", c),
+        Kind::File => {
+            let name = if m.text.starts_with("📄") { "Open" } else { "Play" };
+            column![text(&m.text).size(15), video(app, Pic::File { chat: chat.into(), id: m.id.clone() }, name, c)].spacing(6).into()
+        }
         Kind::Text if lost(m) => column![
             text(m.text.trim_end_matches(store::AWAY)).size(15),
             labeled(icon::RETRY, "Load from phone", false, c, Msg::Recover),
@@ -1696,6 +1792,10 @@ mod tests {
         assert_eq!(names(" ANDI ", Filter::All), ["Andi"]);
         assert_eq!(names("", Filter::Unread), ["Family", "Sari"]);
         assert_eq!(names("", Filter::Groups), ["Family"]);
+        let now = jiff::Timestamp::now().as_second();
+        let last = |mine, ago: i64| Chat { last: "hi".into(), mine, time: now - ago, ..chat("A", false, 0) };
+        assert_eq!((waits(&last(false, 5), now), waits(&last(true, 5), now), waits(&last(true, 7200), now)), (Some(false), None, Some(true)));
+        assert_eq!((waits(&last(false, 15 * 86_400), now), waits(&Chat { settled: true, ..last(false, 5) }, now), waits(&Chat { group: true, ..last(false, 5) }, now)), (None, None, None));
         assert_eq!(names("club", Filter::All), ["Old club"]);
         assert_eq!(visible(&chats, &[], "", &Filter::All, true).len(), 1);
         assert!(names("nobody", Filter::All).is_empty());
@@ -1739,7 +1839,7 @@ mod tests {
             if let Some(folder) = std::env::var_os("WALESS_SHOTS") {
                 let c = app.settings.theme.colors();
                 let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
-                ui.draw(&mut renderer, &Theme::Dark, &iced::advanced::renderer::Style { text_color: c.text }, mouse::Cursor::Available(at));
+                ui.draw(&mut renderer, &look(app), &iced::advanced::renderer::Style { text_color: c.text }, mouse::Cursor::Available(at));
                 cache = Some(ui.into_cache());
                 let pixels = renderer.screenshot(iced::Size::new(1400, 900), 1.0, c.background);
                 image_file(PathBuf::from(folder).join(format!("shot{shown}.png")), pixels);
@@ -1837,6 +1937,25 @@ mod tests {
         }
         act(&mut app, Point::new(1300.0, 300.0), &left);
         assert!(app.adding.is_none(), "a click beside it closes it");
+        // The two lists of who waits, catching up with a busy group, and the news.
+        let _ = update(&mut app, Msg::Filter(Filter::Waiting));
+        act(&mut app, Point::new(300.0, 300.0), &[]);
+        let _ = update(&mut app, Msg::Filter(Filter::All));
+        let mut busy = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
+        busy.unread = 900;
+        let _ = update(&mut app, Msg::Open(busy));
+        act(&mut app, input, &[]);
+        let all = app.messages.len();
+        let _ = update(&mut app, Msg::Catching(true));
+        act(&mut app, input, &[]);
+        assert!(app.messages.len() < all);
+        let _ = update(&mut app, Msg::Caught);
+        assert!(app.messages.len() == all && app.missed.is_empty());
+        app.news = true;
+        app.settings.seen = news::VERSION.into(); // so the test does not write my real settings
+        act(&mut app, input, &[]);
+        act(&mut app, input, &[key("Esc", none)]);
+        assert!(!app.news && app.open.is_some(), "Escape closes the news first");
         // A photo that left the view gives its memory back but keeps its place.
         let pic = Pic::Media { chat: "1@g.us".into(), id: "996".into() };
         app.asked.insert(pic.clone());

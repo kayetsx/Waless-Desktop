@@ -328,6 +328,12 @@ pub const MEDIA: (&str, &str) = ("Photos and videos\0*.jpg;*.jpeg;*.png;*.webp;*
 pub const AUDIO: (&str, &str) = ("Audio\0*.mp3;*.m4a;*.aac;*.amr;*.ogg;*.opus\0", "Choose an audio file");
 pub const ANY: (&str, &str) = ("All files\0*.*\0", "Choose a document");
 
+/// Says something in a small Windows dialog and waits until it is closed.
+pub fn alarm(words: &str) {
+    // SAFETY: both texts are zero-ended and live until the call returns.
+    unsafe { MessageBoxW(null_mut(), wide(words).as_ptr(), wide("Waless").as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
 /// Opens the Camera app of Windows and waits for the first photo or video it saves.
 pub fn camera() -> Option<PathBuf> {
     let mut place = null_mut();

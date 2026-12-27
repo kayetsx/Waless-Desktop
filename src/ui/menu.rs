@@ -116,8 +116,11 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
                 if chat.unread > 0 || chat.marked { act(icon::READ, "Mark as read", Order::Read(jid())) } else { act(icon::UNREAD, "Mark as unread", Order::Unread(jid())) },
                 act(icon::HEART, if chat.favorite { "Remove from Favorites" } else { "Add to Favorites" }, Order::Favorite(jid(), !chat.favorite)),
                 entry(icon::LIST, "Add to list", true, c, Msg::Page(Page::Lists)),
-                line(c),
             ];
+            if !chat.group && chat.time > 0 {
+                rows.push(act(icon::WAITING, if chat.settled { "Needs an answer" } else { "No answer needed" }, Order::Settle(jid(), !chat.settled)));
+            }
+            rows.push(line(c));
             if !chat.group {
                 rows.push(if app.blocked.contains(&chat.jid) {
                     act(icon::BLOCK, "Unblock", Order::Block(jid(), false))
@@ -153,7 +156,7 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
         Page::Sure(danger) => {
             let (question, name, order) = match danger {
                 Danger::Block => (format!("Block {}? They can no longer call you or send you messages.", chat.name), "Block", Order::Block(jid(), true)),
-                Danger::Clear => (format!("Delete all messages in {}, here and on your phone? Starred messages stay on your phone.", chat.name), "Clear chat", Order::Clear { chat: jid(), delete: false }),
+                Danger::Clear => (format!("Delete all messages in {}, here and on your phone? Starred messages stay.", chat.name), "Clear chat", Order::Clear { chat: jid(), delete: false }),
                 Danger::Delete => (format!("Delete the chat with {} and its messages, here and on your phone?", chat.name), "Delete chat", Order::Clear { chat: jid(), delete: true }),
             };
             vec![column![

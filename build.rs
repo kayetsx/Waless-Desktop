@@ -13,23 +13,26 @@ fn main() {
     std::fs::write(out.join("waless.ico"), ico()).unwrap();
     std::fs::write(
         out.join("waless.rc"),
+        // Taken from Cargo.toml, so there is one place to change it.
         r#"1 ICON "waless.ico"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @,0
+PRODUCTVERSION @,0
 {
   BLOCK "StringFileInfo" {
     BLOCK "040904b0" {
       VALUE "FileDescription", "Waless"
       VALUE "ProductName", "Waless"
       VALUE "OriginalFilename", "waless.exe"
-      VALUE "FileVersion", "0.1.0"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "FileVersion", "%"
+      VALUE "ProductVersion", "%"
     }
   }
   BLOCK "VarFileInfo" { VALUE "Translation", 0x0409, 1200 }
 }
-"#,
+"#
+        .replace('@', &env!("CARGO_PKG_VERSION").replace('.', ","))
+        .replace('%', env!("CARGO_PKG_VERSION")),
     )
     .unwrap();
     let made = Command::new("windres").current_dir(&out).args(["waless.rc", "-O", "coff", "-o", "waless.o"]).status();

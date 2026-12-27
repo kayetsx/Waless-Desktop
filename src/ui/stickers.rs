@@ -172,13 +172,13 @@ fn gifs<'a>(app: &'a App, panel: &'a Panel, c: Colors) -> Element<'a, super::Msg
     if app.settings.giphy.is_empty() {
         let ask = column![
             text("GIFs come from GIPHY, which asks every app for a key. Make a free one at developers.giphy.com (Create an App, then API) and paste it here. What you search for is sent to GIPHY.").size(14),
-            row![text_input("Your GIPHY API key", &panel.words).on_input(Msg::Words).on_submit(Msg::Key).padding(9), pill("Save", true, c, Msg::Key)].spacing(8).align_y(Center),
+            row![text_input("Your GIPHY API key", &panel.words).on_input(Msg::Words).on_submit(Msg::Key).style(super::field(c, 10.0)).padding(9), pill("Save", true, c, Msg::Key)].spacing(8).align_y(Center),
             text(&panel.about).size(13),
         ].spacing(10).padding(16);
         return container(Element::from(ask).map(super::Msg::Panel)).height(300).into();
     }
     let tabs = THEMES.iter().map(|(face, words)| button(container(text(*face).size(18)).center(26)).padding(6).style(row_style(panel.asked == *words, c)).on_press(Msg::Find((*words).into())).into());
-    let top = column![row(tabs).spacing(4), text_input("Search GIFs via GIPHY, then press Enter", &panel.words).on_input(Msg::Words).on_submit(Msg::Find(panel.words.clone())).padding(9)].spacing(8);
+    let top = column![row(tabs).spacing(4), text_input("Search GIFs via GIPHY, then press Enter", &panel.words).on_input(Msg::Words).on_submit(Msg::Find(panel.words.clone())).style(super::field(c, 10.0)).padding(9)].spacing(8);
     let grid: Element<_> = if panel.gifs.is_empty() {
         note(&panel.about)
     } else {
@@ -220,7 +220,7 @@ pub fn view<'a>(app: &'a App, panel: &'a Panel, c: Colors) -> Element<'a, super:
         ];
         tabs.extend(MOODS.iter().enumerate().map(|(i, (face, _))| tab(i + 2, text(*face).size(18).into())));
         tabs.push(icon_button(icon::PLUS, "Make a sticker from a picture", false, c, Position::Top, Msg::Create));
-        let top: Element<_> = column![row(tabs).spacing(4).align_y(Center), text_input("Search your stickers", &panel.search).on_input(Msg::Search).padding(9)].spacing(8).into();
+        let top: Element<_> = column![row(tabs).spacing(4).align_y(Center), text_input("Search your stickers", &panel.search).on_input(Msg::Search).style(super::field(c, 10.0)).padding(9)].spacing(8).into();
         let shown = matching(&panel.list, panel.tab, &panel.search);
         let grid: Element<_> = if shown.is_empty() {
             note(match panel.tab {

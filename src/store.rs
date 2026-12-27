@@ -22,6 +22,8 @@ pub enum Kind {
     Photo = 1,
     Sticker = 2,
     Video = 3,
+    /// A document or sound.
+    File = 4,
 }
 
 fn kind(n: i64) -> Kind {
@@ -29,6 +31,7 @@ fn kind(n: i64) -> Kind {
         1 => Kind::Photo,
         2 => Kind::Sticker,
         3 => Kind::Video,
+        4 => Kind::File,
         _ => Kind::Text,
     }
 }
@@ -55,6 +58,8 @@ pub struct Chat {
     pub favorite: bool,
     /// I marked it as unread myself.
     pub marked: bool,
+    /// I said its last message needs no answer.
+    pub settled: bool,
 }
 
 /// A list of chats that I made on my phone.
@@ -111,6 +116,8 @@ pub struct Message {
     pub starred: bool,
     pub pinned: bool,
     pub reactions: Vec<Reaction>,
+    /// It mentions me or answers me. Known only while it is stored.
+    pub to_me: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -228,6 +235,15 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 7 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE messages ADD COLUMN to_me INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE chats ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 7;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -281,9 +297,9 @@ impl Store {
     /// Stores a message once. Returns whether it was new.
     pub fn add(&self, chat: &str, m: &Message, unread: bool) -> Result<bool> {
         let new = self.0.execute(
-            "INSERT OR IGNORE INTO messages (chat, id, sender, mine, text, quote, time, status, kind, media, starred, place)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![chat, m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, m.kind as i64, m.media, m.starred, jiff::Timestamp::now().as_nanosecond() as i64],
+            "INSERT OR IGNORE INTO messages (chat, id, sender, mine, text, quote, time, status, kind, media, starred, place, to_me)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![chat, m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, m.kind as i64, m.media, m.starred, jiff::Timestamp::now().as_nanosecond() as i64, m.to_me],
         )? > 0;
         if !new {
             // Saved by a version that did not keep pictures.
@@ -423,9 +439,20 @@ impl Store {
         self.0.execute("UPDATE chats SET marked = ?2, unread = CASE WHEN ?2 THEN unread ELSE 0 END WHERE jid = ?1", params![chat, on]).map(drop)
     }
 
-    /// Removes a chat's messages up to a time, and with `delete` also the chat from the list, unless newer ones are left.
+    /// Notes that the last message of a chat needs no answer, or that it does after all.
+    pub fn settle(&self, chat: &str, on: bool) -> Result<()> {
+        self.0.execute("UPDATE chats SET settled = iif(?2, time, 0) WHERE jid = ?1", params![chat, on]).map(drop)
+    }
+
+    /// The time of the oldest of a chat's `unread` newest messages from others.
+    pub fn unread_since(&self, chat: &str, unread: u32) -> i64 {
+        let sql = "SELECT time FROM messages WHERE chat = ?1 AND NOT mine ORDER BY time DESC, place DESC, id DESC LIMIT 1 OFFSET ?2";
+        self.0.query_row(sql, params![chat, unread.saturating_sub(1)], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// Removes a chat's messages up to a time, except starred ones. With `delete` those go too, and the chat leaves the list unless newer ones are left.
     pub fn clear(&self, chat: &str, delete: bool, upto: i64) -> Result<()> {
-        self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2", params![chat, upto])?;
+        self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2 AND (?3 OR NOT starred)", params![chat, upto, delete])?;
         for table in ["reactions", "receipts"] {
             self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id NOT IN (SELECT id FROM messages WHERE chat = ?1)"), [chat])?;
         }
@@ -506,8 +533,8 @@ impl Store {
     }
 
     /// The ids of messages that may have a picture on disk.
-    pub fn pictured(&self, chat: &str, upto: i64) -> Result<Vec<String>> {
-        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0 AND time <= ?2")?.query_map(params![chat, upto], |r| r.get(0))?.collect()
+    pub fn pictured(&self, chat: &str, delete: bool, upto: i64) -> Result<Vec<String>> {
+        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0 AND time <= ?2 AND (?3 OR NOT starred)")?.query_map(params![chat, upto, delete], |r| r.get(0))?.collect()
     }
 
     /// My favorite chats in order: (WhatsApp's id, the chat here).
@@ -663,7 +690,7 @@ impl Store {
         let mut query = self.0.prepare(
             &format!("SELECT c.jid, coalesce(CASE WHEN c.jid LIKE '%@g.us' THEN c.name END, {TITLE}, c.name), c.unread, c.time, l.text, coalesce(l.mine, 0),
                c.archived, c.pinned, c.parent, c.community, c.announce, c.muted > unixepoch(),
-               c.marked, EXISTS (SELECT 1 FROM favorites f WHERE f.jid = c.jid)
+               c.marked, EXISTS (SELECT 1 FROM favorites f WHERE f.jid = c.jid), c.settled >= c.time
              FROM chats c LEFT JOIN names n ON n.jid = c.jid
              LEFT JOIN messages l ON l.chat = c.jid AND l.id = (SELECT id FROM messages m WHERE m.chat = c.jid ORDER BY time DESC, place DESC, id DESC LIMIT 1)
              WHERE c.jid != 'status@broadcast' AND (l.id IS NOT NULL OR c.time > 0 OR c.parent IS NOT NULL OR c.community OR c.archived)
@@ -690,6 +717,7 @@ impl Store {
                     muted: r.get(11)?,
                     marked: r.get(12)?,
                     favorite: r.get(13)?,
+                    settled: r.get(14)?,
                     jid,
                 })
             })?
@@ -698,22 +726,30 @@ impl Store {
 
     /// The newest `limit` messages, oldest first.
     pub fn messages(&self, chat: &str, limit: u32) -> Result<Vec<Message>> {
-        self.list(chat, None, 0, limit)
+        self.list(chat, None, 0, limit, false)
+    }
+
+    /// Messages from others since a time that probably matter to me, oldest first.
+    pub fn catch_up(&self, chat: &str, since: i64) -> Result<Vec<Message>> {
+        self.list(chat, None, since - 1, 300, true)
     }
 
     /// One person's status updates from the last 24 hours, oldest first.
     pub fn status_of(&self, jid: &str, now: i64) -> Result<Vec<Message>> {
-        self.list(STATUS, Some(jid), now - 86_400, 200)
+        self.list(STATUS, Some(jid), now - 86_400, 200, false)
     }
 
-    fn list(&self, chat: &str, sender: Option<&str>, after: i64, limit: u32) -> Result<Vec<Message>> {
+    fn list(&self, chat: &str, sender: Option<&str>, after: i64, limit: u32, matters: bool) -> Result<Vec<Message>> {
         let mut query = self.0.prepare(
             &format!("SELECT m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, {NAME}, m.kind, m.starred, m.pinned > unixepoch()
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
-             WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4 ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2"),
+             WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4
+               AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
+                 OR (SELECT count(*) FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.emoji != '') >= 3)))
+             ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2"),
         )?;
         let mut rows: Vec<Message> = query
-            .query_map(params![chat, limit, sender, after], |r| {
+            .query_map(params![chat, limit, sender, after, matters], |r| {
                 let jid: String = r.get(1)?;
                 let name: Option<String> = r.get(7)?;
                 let mine = r.get(2)?;
@@ -730,6 +766,7 @@ impl Store {
                     starred: r.get(9)?,
                     pinned: r.get(10)?,
                     reactions: Vec::new(),
+                    to_me: false,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -876,6 +913,39 @@ mod tests {
         }
         assert_eq!(s.messages("7@s.whatsapp.net", 9).unwrap().iter().map(|m| m.id.as_str()).collect::<String>(), "mza");
         assert_eq!((s.chats().unwrap()[0].last.as_str(), s.outline("7@s.whatsapp.net").unwrap()[0].id.as_str()), ("a", "a"));
+    }
+
+    #[test]
+    fn catching_up_shows_only_what_matters() {
+        let (s, _) = temp("catch");
+        let c = "1@g.us";
+        let say = |id: &str, text: &str, to_me, time| s.add(c, &Message { text: text.into(), to_me, ..msg(id, false, time) }, true).unwrap();
+        say("old", "https://a.example", false, 1);
+        say("chat", "haha", false, 2);
+        say("me", "@Me look", true, 3);
+        say("link", "see https://a.example", false, 4);
+        say("file", "📄 a.pdf", false, 5);
+        say("loved", "news", false, 6);
+        for who in ["a", "b", "c"] {
+            s.react(c, "loved", &Reaction { sender: who.into(), emoji: "👍".into(), time: 7 }).unwrap();
+        }
+        s.add(c, &Message { text: "https://mine.example".into(), ..msg("mine", true, 8) }, false).unwrap();
+        let since = s.unread_since(c, 5);
+        assert_eq!(since, 2);
+        let ids: Vec<_> = s.catch_up(c, since).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["me", "link", "file", "loved"]);
+    }
+
+    #[test]
+    fn a_chat_is_settled_until_the_next_message() {
+        let (s, _) = temp("settled");
+        let c = "7@s.whatsapp.net";
+        s.add(c, &msg("a", false, 5), true).unwrap();
+        assert!(!s.chats().unwrap()[0].settled);
+        s.settle(c, true).unwrap();
+        assert!(s.chats().unwrap()[0].settled);
+        s.add(c, &msg("b", false, 6), true).unwrap();
+        assert!(!s.chats().unwrap()[0].settled);
     }
 
     #[test]

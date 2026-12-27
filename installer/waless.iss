@@ -1,5 +1,5 @@
 ; Builds waless-setup.exe: ISCC installer\waless.iss, after cargo build --release.
-#define Version "0.1.0"
+#define Version GetStringFileInfo("..\target\release\waless.exe", "ProductVersion")
 ; Other names let a test run beside the real Waless: ISCC /DName=... /DTray=... /DId=...
 #ifndef Name
   #define Name "Waless"

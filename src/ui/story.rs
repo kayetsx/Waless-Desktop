@@ -72,7 +72,7 @@ impl Story {
         match self.item().kind {
             Kind::Photo | Kind::Sticker => Some(Pic::Media { chat, id }),
             Kind::Video => Some(Pic::Video { chat, id }),
-            Kind::Text => None,
+            Kind::Text | Kind::File => None,
         }
     }
 
@@ -312,6 +312,7 @@ pub fn view<'a>(app: &'a App, story: &'a Story) -> Element<'a, super::Msg> {
         text_input("Type a reply", &story.reply)
             .on_input(|words| super::Msg::Story(Msg::Reply(words)))
             .on_submit(super::Msg::Story(Msg::Send(story.reply.clone())))
+            .style(super::field(c, 10.0))
             .padding(11)
     ]
     .spacing(6)

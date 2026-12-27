@@ -60,6 +60,8 @@ pub const DOCUMENT: char = '\u{E8A5}';
 pub const CAMERA: char = '\u{E722}';
 pub const AUDIO: char = '\u{E7F6}';
 pub const POLL: char = '\u{E8FD}';
+pub const WAITING: char = '\u{E823}';
+pub const CATCH_UP: char = '\u{E71C}';
 pub const QR: char = '\u{ED14}';
 
 pub fn icon<'a>(code: char, size: f32) -> Text<'a> {

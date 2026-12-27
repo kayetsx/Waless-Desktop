@@ -15,11 +15,14 @@ A light, native Windows client for your own WhatsApp chats, written in Rust. No 
 - **Chats:** direct chats, groups, communities, archive, pins, favorites and lists
 - **Messages:** replies, reactions, forwarding, stars, pins, edits and deletes
 - **Media:** photos, videos, moving stickers and GIFs (GIF search needs your own free GIPHY key)
+- **Attach:** documents, audio, contacts and polls
 - **Status:** view and post
+- **Waiting:** see who still needs an answer from you, and who has not answered you
+- **Catch-up:** in a busy group, show only mentions, answers to you, links, files, polls and popular messages
 - **Themes:** Light, Dark and Midnight, or your own colors
 - **Windows:** tray icon, notifications and keyboard shortcuts
 
-Calls and voice notes are not supported. Use your phone for those.
+Calls and voice notes are not supported, and poll results open only on your phone.
 
 ## Build
 
@@ -34,6 +37,8 @@ cargo build --release
 Then run `target\release\waless.exe`. On your phone, open **WhatsApp > Linked devices > Link a device** and scan the QR code.
 
 Run the tests with `cargo test`.
+
+To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC installer\waless.iss` after the release build. The result is in `target\installer`.
 
 ## Your data
 

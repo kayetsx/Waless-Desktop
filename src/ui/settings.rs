@@ -39,6 +39,8 @@ pub enum Msg {
     Notify(bool),
     Tray(bool),
     AskLogOut(bool),
+    /// Handled by the window.
+    News,
     /// Handled by the window, which owns the connection.
     LogOut,
 }
@@ -94,6 +96,7 @@ impl Page {
                 self.confirm = false;
                 store = false;
             }
+            Msg::News => store = false,
             Msg::Notify(on) => settings.notify = on,
             Msg::Tray(on) => settings.tray = on,
             Msg::Size(step) => settings.size = settings.size.saturating_add_signed(step).clamp(80, 150),
@@ -137,7 +140,7 @@ impl Page {
             channel("Red", 0),
             channel("Green", 1),
             channel("Blue", 2),
-            row![text("Code").width(48), text_input("#5b3fd6", &self.hex).on_input(Msg::Hex).width(120)].spacing(10).align_y(Center),
+            row![text("Code").width(48), text_input("#5b3fd6", &self.hex).on_input(Msg::Hex).style(super::field(c, 8.0)).padding(8).width(120)].spacing(10).align_y(Center),
         ]
         .spacing(10);
 
@@ -151,7 +154,7 @@ impl Page {
             colors = colors.push(text(format!("Text is hard to read on: {}.", bad.join(", "))));
         }
         let mut save = row![
-            text_input("Name this theme", &self.name).on_input(Msg::Name).on_submit(Msg::SaveTheme).width(200),
+            text_input("Name this theme", &self.name).on_input(Msg::Name).on_submit(Msg::SaveTheme).style(super::field(c, 8.0)).padding(8).width(200),
             labeled(icon::SAVE, "Save theme", true, c, Msg::SaveTheme),
         ]
         .spacing(8)
@@ -191,6 +194,8 @@ impl Page {
         }))
         .spacing(8);
 
+        let about = row![text(format!("Waless {}", super::news::VERSION)).width(Fill), labeled(icon::STAR, "What's new", false, c, Msg::News)].align_y(Center);
+
         let page = column![
             row![icon(icon::SETTINGS, 22.0), text("Settings").size(24)].spacing(10).align_y(Center),
             section(icon::THEME, "Theme", themes.into(), c),
@@ -199,6 +204,7 @@ impl Page {
             section(icon::BELL, "Notifications", background.into(), c),
             section(icon::KEYS, "Keyboard shortcuts", shortcuts.into(), c),
             section(icon::PERSON, "Account", account.into(), c),
+            section(icon::INFO, "About", about.into(), c),
         ]
         .spacing(16)
         .padding(24)

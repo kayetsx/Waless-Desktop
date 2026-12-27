@@ -16,6 +16,8 @@ pub enum Pic {
     Video { chat: String, id: String },
     /// The same file, played inside its bubble as a GIF.
     Loop { chat: String, id: String },
+    /// A document or sound, opened in the program Windows uses for it.
+    File { chat: String, id: String },
     /// A preview in the GIF tab.
     Gif { id: String, url: String },
 }
@@ -87,14 +89,26 @@ pub enum Cached {
     No,
 }
 
+/// Ids come from other people, so nothing but letters and digits reaches the disk.
+fn safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(80).collect()
+}
+
+/// Where a document or sound is kept. `ending` is one of `TYPES`, never the sender's own.
+pub fn file_path(chat: &str, id: &str, ending: &str) -> PathBuf {
+    data_dir().join("media").join(format!("{}-{}-file.{ending}", safe(chat), safe(id)))
+}
+
 impl Pic {
     pub fn path(&self) -> PathBuf {
-        // Ids come from other people, so nothing but letters and digits reaches the disk.
-        let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(80).collect::<String>();
         match self {
             Pic::Avatar(jid) => data_dir().join("avatars").join(format!("{}.img", safe(jid))),
             Pic::Media { chat, id } => data_dir().join("media").join(format!("{}-{}.img", safe(chat), safe(id))),
             Pic::Sticker(hash) => data_dir().join("media").join(format!("sticker-{}.img", safe(hash))),
+            Pic::File { chat, id } => {
+                let at = |ending: &str| file_path(chat, id, ending);
+                TYPES.iter().map(|(ending, _)| at(ending)).find(|path| path.exists()).unwrap_or_else(|| at("none"))
+            }
             Pic::Gif { id, .. } => gifs_dir().join(format!("{}.img", safe(id))),
             Pic::Video { chat, id } | Pic::Loop { chat, id } => data_dir().join("media").join(format!("{}-{}.mp4", safe(chat), safe(id))),
         }
@@ -222,31 +236,49 @@ pub fn is_audio(file: &std::path::Path) -> bool {
     file_type(file).starts_with("audio/")
 }
 
+/// Files that are safe to open, and what phones call them. Programs and scripts are left out on purpose.
+const TYPES: [(&str, &str); 20] = [
+    ("pdf", "application/pdf"),
+    ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xls", "application/vnd.ms-excel"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("txt", "text/plain"),
+    ("csv", "text/csv"),
+    ("zip", "application/zip"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("png", "image/png"),
+    ("webp", "image/webp"),
+    ("mp4", "video/mp4"),
+    ("mp3", "audio/mpeg"),
+    ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"),
+    ("amr", "audio/amr"),
+    ("ogg", "audio/ogg; codecs=opus"),
+];
+
 /// What kind of file this is, in the words phones use to choose the app that opens it.
 pub fn file_type(file: &std::path::Path) -> &'static str {
-    match file_ending(file).as_str() {
-        "pdf" => "application/pdf",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "zip" => "application/zip",
+    let ending = file_ending(file);
+    match ending.as_str() {
+        "opus" => "audio/ogg; codecs=opus",
         "apk" => "application/vnd.android.package-archive",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "mp4" => "video/mp4",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "aac" => "audio/aac",
-        "amr" => "audio/amr",
-        "ogg" | "opus" => "audio/ogg; codecs=opus",
-        _ => "application/octet-stream",
+        _ => TYPES.iter().find(|(known, _)| *known == ending).map_or("application/octet-stream", |(_, kind)| kind),
     }
+}
+
+/// The ending to keep a received file under, or nothing when Waless should not open it.
+pub fn known_ending(name: Option<&str>, kind: Option<&str>) -> Option<&'static str> {
+    let ending = name.map(|name| file_ending(name.as_ref())).unwrap_or_default();
+    if !ending.is_empty() {
+        return TYPES.iter().find(|(known, _)| *known == ending).map(|(known, _)| *known);
+    }
+    let short = |kind: &str| kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let kind = short(kind?);
+    TYPES.iter().find(|(_, known)| short(known) == kind).map(|(known, _)| *known)
 }
 
 /// Videos that phones play without changing them first.
@@ -349,6 +381,10 @@ mod tests {
         assert_eq!(kind("a.b.Mp3"), ("audio/mpeg", true, false));
         assert_eq!(kind("a.MP4"), ("video/mp4", false, true));
         assert_eq!(kind("a"), ("application/octet-stream", false, false));
+        assert_eq!(known_ending(Some("Bill.PDF"), None), Some("pdf"));
+        assert_eq!(known_ending(None, Some("audio/ogg; codecs=opus")), Some("ogg"));
+        assert_eq!(known_ending(Some("bill.pdf.exe"), Some("application/pdf")), None, "a program is never opened");
+        assert_eq!(known_ending(Some("a.lnk"), Some("application/pdf")), None);
     }
 
     #[test]

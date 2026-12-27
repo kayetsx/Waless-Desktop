@@ -78,7 +78,7 @@ pub fn viewing<'a>(file: PathBuf, c: Colors) -> Element<'a, super::Msg> {
 
 /// A message whose content stayed on the phone, so it cannot be passed on from here.
 fn away(m: &Message) -> bool {
-    let kinds = ["📄 Document: ", "📷 View-once photo: ", "🎬 View-once video: ", "📷 Photo: ", "🎬 Video: "];
+    let kinds = ["📄 ", "📷 View-once photo: ", "🎬 View-once video: ", "📷 Photo: ", "🎬 Video: "];
     m.kind == Kind::Text && (m.text.ends_with(store::AWAY) || kinds.iter().any(|kind| m.text.starts_with(kind)))
 }
 
@@ -88,6 +88,7 @@ fn words(m: &Message) -> &str {
         Kind::Text => &m.text,
         Kind::Photo => m.text.strip_prefix("📷 Photo: ").unwrap_or(""),
         Kind::Video => m.text.strip_prefix("🎬 Video: ").or(m.text.strip_prefix("GIF: ")).unwrap_or(""),
+        Kind::File => m.text.split_once(": ").map_or("", |(_, caption)| caption),
         Kind::Sticker => "",
     }
 }
@@ -101,6 +102,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
                 let pic = match m.kind {
                     Kind::Text => None,
                     Kind::Video => Some(Pic::Video { chat: chat_id, id }),
+                    Kind::File => Some(Pic::File { chat: chat_id, id }),
                     _ => Some(Pic::Media { chat: chat_id, id }),
                 };
                 let file = pic.filter(|pic| matches!(pic.cached(), Cached::Yes)).map(|pic| pic.path());
@@ -144,7 +146,11 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
             app.actions = None;
             return aside(move || {
                 let bytes = std::fs::read(&file).ok();
-                let ending = if file.extension().is_some_and(|e| e == "mp4") { "mp4" } else { media::ending(bytes.as_deref().unwrap_or_default()) };
+                // Pictures are kept without their own ending.
+                let ending = match file.extension().and_then(|e| e.to_str()) {
+                    Some(ending) if ending != "img" => ending,
+                    _ => media::ending(bytes.as_deref().unwrap_or_default()),
+                };
                 let name = local(jiff::Timestamp::now().as_second(), "Waless %Y-%m-%d %H.%M.%S");
                 let place = tray::pick_place(&format!("{name}.{ending}"), ending)?;
                 let saved = bytes.is_some_and(|bytes| std::fs::write(place, bytes).is_ok());
@@ -196,7 +202,7 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
                 rows.push(entry(icon::REPLY, "Reply", false, c, Msg::Reply));
             }
             if let Some(file) = &menu.file {
-                let name = match m.kind { Kind::Photo => "Save photo", Kind::Sticker => "Save sticker", _ => "Save video" };
+                let name = match m.kind { Kind::Photo => "Save photo", Kind::Sticker => "Save sticker", Kind::File => "Save file", _ => "Save video" };
                 rows.push(entry(icon::SAVE, name, false, c, Msg::Save(file.clone())));
                 if m.kind == Kind::Photo {
                     rows.push(entry(icon::PHOTO, "Copy photo", false, c, Msg::CopyPhoto(file.clone())));
@@ -244,7 +250,7 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
                 let face = avatar(app, &chat.jid, &chat.name, 32, c);
                 button(row![face, one_line(&chat.name, 14.0)].spacing(10).align_y(Center)).padding([5, 12]).width(Fill).style(row_style(false, c)).on_press(super::Msg::Actions(Msg::To(chat.clone()))).into()
             }));
-            let top = column![back(), text_input("Forward to...", &menu.search).id("forward").on_input(Msg::Search).padding(9)].spacing(6);
+            let top = column![back(), text_input("Forward to...", &menu.search).id("forward").on_input(Msg::Search).style(super::field(c, 10.0)).padding(9)].spacing(6);
             let body = column![Element::from(top).map(super::Msg::Actions), smooth(scrollable(list).height(320))].spacing(6);
             return over(card(vec![body.into()], 300.0, c), super::Msg::Actions(Msg::Close), menu.at, Size::new(300.0, 430.0), window);
         }

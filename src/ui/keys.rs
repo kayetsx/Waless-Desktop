@@ -154,7 +154,9 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
 
 /// Closes one thing, the topmost.
 fn escape(app: &mut App) {
-    if app.adding.take().is_some() || app.viewer.take().is_some() || app.story.take().is_some() || app.actions.take().is_some() || app.menu.take().is_some() {
+    if app.news {
+        let _ = super::update(app, Msg::News(false));
+    } else if app.adding.take().is_some() || app.viewer.take().is_some() || app.story.take().is_some() || app.actions.take().is_some() || app.menu.take().is_some() {
     } else if app.page.take().is_some() || app.panel.take().is_some() {
     } else if !app.attached.is_empty() {
         app.attached.clear();

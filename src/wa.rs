@@ -82,6 +82,8 @@ pub enum Order {
     /// Mark as unread.
     Unread(String),
     Favorite(String, bool),
+    /// The last message of a chat needs no answer, or does after all.
+    Settle(String, bool),
     /// Put a chat in one of my lists, or take it out.
     List { chat: String, list: String, on: bool },
     Block(String, bool),
@@ -379,28 +381,10 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
                 }
             });
         }
-        Order::Archive(chat, on) => {
-            tokio::spawn(async move {
-                let Ok(jid) = chat.parse::<Jid>() else { return };
-                let actions = client.chat_actions();
-                let done = if on { actions.archive_chat(&jid, None).await } else { actions.unarchive_chat(&jid, None).await };
-                if done.is_ok() {
-                    // WhatsApp unpins what it archives.
-                    shared.change(|s| s.arrange(&chat, Some(on), on.then_some(false)));
-                }
-            });
+        Order::Settle(chat, on) => {
+            shared.change(|s| s.settle(&chat, on));
         }
-        Order::Pin(chat, on) => {
-            tokio::spawn(async move {
-                let Ok(jid) = chat.parse::<Jid>() else { return };
-                let actions = client.chat_actions();
-                let done = if on { actions.pin_chat(&jid).await } else { actions.unpin_chat(&jid).await };
-                if done.is_ok() {
-                    shared.change(|s| s.arrange(&chat, None, Some(on)));
-                }
-            });
-        }
-        order @ (Order::Mute(..) | Order::Unread(_) | Order::Favorite(..) | Order::List { .. } | Order::Block(..) | Order::Clear { .. } | Order::Message { .. }) => {
+        order @ (Order::Archive(..) | Order::Pin(..) | Order::Mute(..) | Order::Unread(_) | Order::Favorite(..) | Order::List { .. } | Order::Block(..) | Order::Clear { .. } | Order::Message { .. }) => {
             tokio::spawn(async move {
                 if let Err(problem) = manage(&shared, &client, order).await {
                     shared.tell(Update::Notice(format!("That did not work: {problem}")));
@@ -459,6 +443,17 @@ async fn manage(shared: &Arc<Shared>, client: &Client, order: Order) -> Result<(
                 Some(_) => actions.mute_chat_until(&jid, until * 1000).await?,
             }
             shared.change(|s| s.mute(&chat, until));
+        }
+        Order::Archive(chat, on) => {
+            let jid = chat.parse::<Jid>()?;
+            if on { actions.archive_chat(&jid, None).await? } else { actions.unarchive_chat(&jid, None).await? }
+            // WhatsApp unpins what it archives.
+            shared.change(|s| s.arrange(&chat, Some(on), on.then_some(false)));
+        }
+        Order::Pin(chat, on) => {
+            let jid = chat.parse::<Jid>()?;
+            if on { actions.pin_chat(&jid).await? } else { actions.unpin_chat(&jid).await? }
+            shared.change(|s| s.arrange(&chat, None, Some(on)));
         }
         Order::Unread(chat) => {
             actions.mark_chat_as_read(&chat.parse()?, false, None).await?;
@@ -568,7 +563,7 @@ async fn blocked(shared: &Shared, client: &Client) {
 
 /// Removes a chat's messages up to a time, with their files.
 fn empty(store: &Store, chat: &str, delete: bool, upto: i64) -> rusqlite::Result<()> {
-    for id in store.pictured(chat, upto)? {
+    for id in store.pictured(chat, delete, upto)? {
         forget_files(chat, &id);
     }
     store.together(|s| s.clear(chat, delete, upto))
@@ -608,7 +603,7 @@ async fn tell_read(shared: &Shared, client: &Client, chat: Option<&str>) {
 /// Downloads one picture to disk. Failures are not remembered, so it is tried again later.
 async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
     // Only a few are fetched at once, so one that hangs must not keep its place.
-    let limit = if matches!(pic, Pic::Video { .. } | Pic::Loop { .. }) { 1800 } else { 90 };
+    let limit = if matches!(pic, Pic::Video { .. } | Pic::Loop { .. } | Pic::File { .. }) { 1800 } else { 90 };
     let bytes: Result<Option<Vec<u8>>, Problem> = tokio::time::timeout(Duration::from_secs(limit), async {
         match &pic {
             Pic::Avatar(jid) => {
@@ -646,17 +641,26 @@ async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
                 }
             }
             Pic::Gif { .. } => Err("comes from GIPHY".into()),
-            Pic::Video { chat, id } | Pic::Loop { chat, id } => {
+            Pic::Video { chat, id } | Pic::Loop { chat, id } | Pic::File { chat, id } => {
                 let stored = shared.read(|s| s.media(chat, id));
-                let message = wa::Message::decode_from_slice(&stored.ok_or("no video in this message")?)?;
-                let video = message.video_message.as_option().ok_or("no video in this message")?;
+                let message = wa::Message::decode_from_slice(&stored.ok_or("no file in this message")?)?;
+                let base = message.get_base_message();
+                let (file, key, hash, length, kind): (&dyn whatsapp_rust::download::Downloadable, _, _, _, _) = if let Some(v) = base.video_message.as_option() {
+                    (v, &v.media_key, &v.file_sha256, v.file_length, MediaType::Video)
+                } else if let Some(d) = base.document_message.as_option() {
+                    (d, &d.media_key, &d.file_sha256, d.file_length, MediaType::Document)
+                } else if let Some(a) = base.audio_message.as_option() {
+                    (a, &a.media_key, &a.file_sha256, a.file_length, MediaType::Audio)
+                } else {
+                    return Err("no file in this message".into());
+                };
                 // Straight to disk: a video can be larger than all of Waless.
-                let path = pic.path();
+                let path = if matches!(pic, Pic::File { .. }) { crate::media::file_path(chat, id, ending(base).ok_or("not a kind to open")?) } else { pic.path() };
                 std::fs::create_dir_all(path.parent().expect("always inside a folder"))?;
                 let temp = path.with_extension("tmp");
                 let done: Result<(), Problem> = async {
-                    if client.download_to_writer(video, std::fs::File::create(&temp)?, Default::default()).await.is_err() {
-                        let again = renewed(shared, client, chat, id, &video.media_key, &video.file_sha256, video.file_length, MediaType::Video).await?;
+                    if client.download_to_writer(file, std::fs::File::create(&temp)?, Default::default()).await.is_err() {
+                        let again = renewed(shared, client, chat, id, key, hash, length, kind).await?;
                         client.download_to_writer(&again, std::fs::File::create(&temp)?, Default::default()).await?;
                     }
                     Ok(())
@@ -915,6 +919,7 @@ async fn is_admin(client: &Client, group: &Jid, who: &str) -> bool {
 fn forget_files(chat: &str, id: &str) {
     let _ = std::fs::remove_file(Pic::Media { chat: chat.into(), id: id.into() }.path());
     let _ = std::fs::remove_file(Pic::Video { chat: chat.into(), id: id.into() }.path());
+    let _ = std::fs::remove_file(Pic::File { chat: chat.into(), id: id.into() }.path());
 }
 
 /// A pin or unpin: the message, and until when it is pinned.
@@ -1322,6 +1327,16 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
             forget_files(&chat, &change.message_id);
             shared.change(|s| s.together(|s| s.delete(&chat, &change.message_id)));
         }
+        Event::DeleteChatUpdate(change) => {
+            let chat = person(client, &change.jid).await;
+            let upto = change.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map_or(change.timestamp.as_secs(), muted_until);
+            shared.change(|s| empty(s, &chat, true, upto));
+        }
+        Event::ClearChatUpdate(change) => {
+            let chat = person(client, &change.jid).await;
+            let upto = change.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map_or(change.timestamp.as_secs(), muted_until);
+            shared.change(|s| empty(s, &chat, false, upto));
+        }
         Event::ArchiveUpdate(change) => {
             let chat = person(client, &change.jid).await;
             shared.change(|s| s.arrange(&chat, change.action.archived, None));
@@ -1390,7 +1405,7 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
         shared.change(|s| s.pin(&chat, id, until));
         return;
     }
-    if let Some((id, store::DELETED)) = correction(message) {
+    if let Some((id, None)) = correction(message) {
         // WhatsApp lets me delete what others wrote only where I am an admin.
         let admin = mine && source.chat.is_group();
         if shared.change(|s| s.together(|s| s.revoke(&chat, id, mine, &sender, admin))) == Some(true) {
@@ -1406,9 +1421,9 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
         }
         return;
     }
-    if let Some((id, text)) = correction(message) {
+    if let Some((id, Some(text))) = correction(message) {
         let edited = message.get_base_message().protocol_message.as_option().and_then(|change| change.edited_message.as_option());
-        let text = mentions(shared, client, edited.unwrap_or(message), text.into()).await;
+        let text = mentions(shared, client, edited.unwrap_or(message), text).await;
         shared.change(|s| s.rewrite(&chat, id, mine, &sender, &text));
         return;
     }
@@ -1425,6 +1440,7 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
         status: store::SENT,
         kind,
         media,
+        to_me: to_me(client, message),
         ..Default::default()
     };
     let saved = shared.change(|s| {
@@ -1552,6 +1568,7 @@ async fn old_message(shared: &Shared, client: &Client, m: &wa::WebMessageInfo, c
         media,
         starred: m.starred == Some(true),
         reactions,
+        to_me: to_me(client, message),
         ..Default::default()
     })
 }
@@ -1587,22 +1604,40 @@ fn picture(message: &wa::Message) -> (Kind, Option<Vec<u8>>) {
         Kind::Photo
     } else if base.video_message.is_set() {
         Kind::Video
+    } else if ending(base).is_some() {
+        Kind::File
     } else {
         return (Kind::Text, None);
     };
     (kind, Some(base.encode_to_vec()))
 }
 
-/// An edit or a "delete for everyone": the message it changes, and the new text.
-fn correction(message: &wa::Message) -> Option<(&str, &str)> {
+/// An edit or a "delete for everyone": the message it changes, and the new text, or nothing when it was deleted.
+fn correction(message: &wa::Message) -> Option<(&str, Option<String>)> {
     use wa::message::protocol_message::Type;
     let change = message.get_base_message().protocol_message.as_option()?;
     let id = change.key.as_option()?.id.as_deref()?;
     match change.r#type {
-        Some(Type::REVOKE) => Some((id, store::DELETED)),
-        Some(Type::MESSAGE_EDIT) => Some((id, change.edited_message.as_option()?.text_content()?)),
+        Some(Type::REVOKE) => Some((id, None)),
+        Some(Type::MESSAGE_EDIT) => Some((id, Some(describe(change.edited_message.as_option()?)?))),
         _ => None,
     }
+}
+
+/// The ending of a document or sound that Waless may open.
+fn ending(base: &wa::Message) -> Option<&'static str> {
+    if let Some(document) = base.document_message.as_option() {
+        return crate::media::known_ending(document.file_name.as_deref(), document.mimetype.as_deref());
+    }
+    base.audio_message.as_option().and_then(|sound| crate::media::known_ending(None, sound.mimetype.as_deref()))
+}
+
+/// Whether a message mentions me or answers one of mine.
+fn to_me(client: &Client, message: &wa::Message) -> bool {
+    let Some(context) = message.context_info() else { return false };
+    let me = [client.pn(), client.lid()];
+    let mine = |jid: &str| jid.parse::<Jid>().is_ok_and(|jid| me.iter().flatten().any(|me| me.user == jid.user && me.server == jid.server));
+    context.mentioned_jid.iter().any(|jid| mine(jid)) || (context.quoted_message.is_set() && context.participant.as_deref().is_some_and(mine))
 }
 
 fn gif(message: &wa::Message) -> bool {
@@ -1761,7 +1796,10 @@ mod tests {
         assert_eq!(one.poll_creation_message_v3.as_option().unwrap().selectable_options_count, Some(1));
         let mut file = wa::Message::default();
         file.document_message.get_or_insert_default().file_name = Some("a.pdf".into());
-        assert_eq!(describe(&file).as_deref(), Some("📄 a.pdf (open on your phone)"));
+        assert_eq!(describe(&file).as_deref(), Some("📄 a.pdf"));
+        assert_eq!(picture(&file).0, Kind::File);
+        file.document_message.get_or_insert_default().file_name = Some("a.exe".into());
+        assert_eq!((describe(&file).as_deref(), picture(&file).0), (Some("📄 a.exe (open on your phone)"), Kind::Text));
     }
 
     #[test]
@@ -1789,7 +1827,13 @@ mod tests {
         let change = m.protocol_message.get_or_insert_default();
         change.key.get_or_insert_default().id = Some("X1".into());
         change.r#type = Some(wa::message::protocol_message::Type::REVOKE);
-        assert_eq!(correction(&m), Some(("X1", "Message deleted")));
+        assert_eq!(correction(&m), Some(("X1", None)));
+        let mut m = wa::Message::default();
+        let change = m.protocol_message.get_or_insert_default();
+        change.key.get_or_insert_default().id = Some("X1".into());
+        change.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        change.edited_message.get_or_insert_default().image_message.get_or_insert_default().caption = Some("Bali".into());
+        assert_eq!(correction(&m), Some(("X1", Some("📷 Photo: Bali".into()))), "a new caption");
         assert_eq!(correction(&wa::Message::text("hi")), None);
         let mut m = wa::Message::default();
         m.video_message.get_or_insert_default().gif_playback = Some(true);

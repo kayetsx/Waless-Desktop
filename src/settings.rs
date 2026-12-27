@@ -20,11 +20,13 @@ pub struct Settings {
     pub tray: bool,
     /// My own key for searching GIFs on GIPHY; empty until I add one.
     pub giphy: String,
+    /// The version whose news I have seen.
+    pub seen: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new() }
+        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new(), seen: String::new() }
     }
 }
 
