@@ -220,6 +220,9 @@ const NAME: &str = "CASE WHEN n.source = 2 THEN n.name ELSE '~' || n.name END";
 /// The same as a chat's title: someone I never saved shows as their number, when it is known.
 const TITLE: &str = "CASE WHEN n.source = 2 THEN n.name WHEN n.jid NOT LIKE '%@s.whatsapp.net' THEN '~' || n.name END";
 
+/// Whether `m` has a web address in its text.
+const LINK: &str = "(m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.text LIKE '%www.%' OR m.text LIKE '%wa.me/%')";
+
 /// The most read receipts one opened chat sends. Beyond that the chat as a whole is marked as read:
 /// thousands at once look like a robot.
 const RECEIPTS: u32 = 300;
@@ -375,7 +378,7 @@ impl Store {
             Find::Files => "(m.kind = 4 OR m.text LIKE '📄 %')",
             Find::Photos => "m.kind = 1",
             Find::Videos => "m.kind = 3",
-            Find::Links => "(m.text LIKE '%http://%' OR m.text LIKE '%https://%')",
+            Find::Links => LINK,
         };
         let mut query = self.0.prepare(&format!(
             "SELECT * FROM (
@@ -961,7 +964,7 @@ impl Store {
             &format!("SELECT m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, {NAME}, m.kind, m.starred, m.pinned > unixepoch()
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
              WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4
-               AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
+               AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR {LINK} OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
                  OR (SELECT count(*) FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.emoji != '') >= 3)))
              ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2 OFFSET ?6"),
         )?;

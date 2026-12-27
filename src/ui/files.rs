@@ -40,8 +40,18 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Inner> {
         Msg::Find(find) => (app.files.find, app.files.limit) = (find, STEP),
         Msg::More => app.files.limit += STEP,
         Msg::Link(url) => {
+            if let Some(number) = number(&url) {
+                let jid = format!("{number}@s.whatsapp.net");
+                if app.chats.iter().any(|chat| chat.jid == jid) {
+                    return Task::done(Inner::Goto(jid, None));
+                }
+                if app.ask(crate::wa::Order::Number(number.clone())) {
+                    app.notice = format!("Looking for +{number} on WhatsApp...");
+                }
+                return Task::none();
+            }
             // Checked again: only a web address may ever reach Windows.
-            let url = if url.starts_with("www.") { format!("https://{url}") } else { url };
+            let url = if address(&url).is_none() { format!("https://{url}") } else { url };
             if link(&url) == Some(&url) && std::process::Command::new("explorer").arg(&url).spawn().is_err() {
                 app.notice = "Could not open the link.".into();
             }
@@ -56,14 +66,62 @@ pub fn search(app: &mut App) {
     app.files.found = app.store.find(app.files.find, &app.files.words, app.files.limit).unwrap_or_default();
 }
 
+/// Endings that make a word an address even without https:// before it.
+const ENDS: [&str; 30] = [
+    "com", "net", "org", "id", "io", "me", "co", "app", "dev", "info", "gov", "edu", "be", "ly", "gg", "tv", "ai", "xyz", "link", "shop", "site", "store", "online", "uk", "us", "eu", "de",
+    "my", "sg", "au",
+];
+
+/// Whether this starts with the name of a website, such as `wa.me/62812`.
+fn website(word: &str) -> bool {
+    let host = word.split(['/', '?', '#', ':']).next().unwrap_or_default().to_ascii_lowercase();
+    let parts: Vec<_> = host.split('.').collect();
+    let valid = parts.len() > 1 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    valid && (ENDS.contains(&parts[parts.len() - 1]) || (parts.len() > 2 && parts[0] == "www"))
+}
+
+/// What comes after https:// or http://, if this starts with it.
+fn address(url: &str) -> Option<&str> {
+    ["https://", "http://"].iter().find_map(|sign| url.get(..sign.len())?.eq_ignore_ascii_case(sign).then(|| &url[sign.len()..]))
+}
+
 /// Where the web addresses are in a text.
 pub fn links(words: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
     words.split_whitespace().filter_map(move |word| {
-        let at = word.find("https://").or_else(|| word.find("http://")).or_else(|| word.trim_start_matches(['(', '"', '\'', '<']).starts_with("www.").then(|| word.find("www."))?)?;
+        let sign = word.char_indices().map(|(at, _)| at).find(|at| address(&word[*at..]).is_some());
+        let at = sign.unwrap_or_else(|| word.len() - word.trim_start_matches(['(', '"', '\'', '<', '*', '_']).len());
+        let (before, mut url) = word.split_at(at);
+        // Signs after an address are not part of it, unless they belong to a pair inside it.
+        while let Some(last) = url.chars().next_back() {
+            let extra = match last {
+                '.' | ',' | ':' | ';' | '!' | '?' | '"' | '\'' | '>' => true,
+                ')' => url.matches(')').count() > url.matches('(').count(),
+                '*' | '_' => before.ends_with(last),
+                _ => false,
+            };
+            if !extra {
+                break;
+            }
+            url = &url[..url.len() - last.len_utf8()];
+        }
+        let good = address(url).map_or_else(|| website(url), |rest| rest.starts_with(|c: char| c.is_alphanumeric() || c == '['));
         let from = word.as_ptr() as usize - words.as_ptr() as usize + at;
-        let word = word[at..].trim_end_matches(['.', ',', ':', ')', '"', '\'', '!', '?', ';', '>', '*', '_']);
-        (word.len() > 10 && !word.contains(['"', '\\'])).then(|| from..from + word.len())
+        (good && !url.contains(['"', '\\'])).then(|| from..from + url.len())
     })
+}
+
+/// The phone number of a link that starts a WhatsApp chat.
+fn number(url: &str) -> Option<String> {
+    let rest = address(url).unwrap_or(url);
+    let (host, path) = rest.split_once('/')?;
+    let number = match host.to_ascii_lowercase().trim_start_matches("www.") {
+        "wa.me" => path.split(['/', '?', '#']).next()?,
+        "api.whatsapp.com" | "web.whatsapp.com" => path.strip_prefix("send")?.trim_start_matches('/').strip_prefix('?')?.split(['&', '#']).find_map(|part| part.strip_prefix("phone="))?,
+        _ => return None,
+    };
+    let number = number.trim_start_matches("%2B").trim_start_matches('+');
+    // Others lead to a shop's message or catalog, which the browser knows.
+    number.bytes().all(|b| b.is_ascii_digit() || b == b'-').then(|| crate::wa::phone_number(number).ok())?
 }
 
 /// The first web address in a text.
@@ -136,8 +194,21 @@ mod tests {
         assert_eq!(link("http://example.com and https://b.example"), Some("http://example.com"));
         let all = |words: &'static str| super::links(words).map(|range| &words[range]).collect::<Vec<_>>();
         assert_eq!(all("é https://a.example/x, (www.example.com)\nhttps://b.example"), ["https://a.example/x", "www.example.com", "https://b.example"]);
-        for bad in ["awww.", "www.", "no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
+        assert_eq!(all("wa.me/62812 Wa.me/62812. Https://A.example *https://b.example* tokopedia.co.id/x?y=1"), ["wa.me/62812", "Wa.me/62812", "Https://A.example", "https://b.example", "tokopedia.co.id/x?y=1"]);
+        // The last sign can belong to the address.
+        assert_eq!(all("https://en.example/Rust_(language) (https://youtu.be/abc_) https://youtu.be/abc_"), ["https://en.example/Rust_(language)", "https://youtu.be/abc_", "https://youtu.be/abc_"]);
+        for bad in ["me@gmail.com", "main.rs", "3.5", "oke...id", ".com", "https://.", "awww.", "www.", "no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
             assert_eq!(link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn links_to_a_number_open_a_chat() {
+        for good in ["wa.me/6281234567890", "https://wa.me/+62812-3456-7890?text=Hi", "https://api.whatsapp.com/send?text=x&phone=6281234567890", "HTTPS://web.whatsapp.com/send/?phone=%2B6281234567890"] {
+            assert_eq!(super::number(good).as_deref(), Some("6281234567890"), "{good}");
+        }
+        for other in ["wa.me/message/ABC123", "https://wa.me/c/6281234567890", "https://example.com/6281234567890", "https://chat.whatsapp.com/AbC", "wa.me/", "wa.me/12"] {
+            assert_eq!(super::number(other), None, "{other}");
         }
     }
 }

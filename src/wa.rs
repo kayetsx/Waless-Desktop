@@ -47,6 +47,8 @@ pub enum Update {
     Blocked(Vec<String>),
     /// These were not sent, so they go back to the message box.
     Unsent { chat: String, text: String, files: Vec<File>, about: Option<String> },
+    /// The number I asked for is on WhatsApp, and this is its chat.
+    Number(String),
     /// Something I asked for did not work; the text says why.
     Notice(String),
     /// This person or group has a new profile photo, or none any more.
@@ -105,6 +107,8 @@ pub enum Order {
     NewSticker { chat: String, file: PathBuf },
     /// Ask my phone again for pictures of this chat that were not kept.
     Recover(String),
+    /// Look for this phone number on WhatsApp, to start a chat.
+    Number(String),
     /// Create a community with this name.
     Community(String),
     Fetch(Pic),
@@ -423,6 +427,16 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
             let original = media.and_then(|m| wa::Message::decode_from_slice(&m).ok()).unwrap_or_else(|| wa::Message::text(words.clone()));
             let message = answer(&to, &about, original, &text, Some(store::STATUS));
             queue(shared, client, to, new_id(), Some(words), message);
+        }
+        Order::Number(number) => {
+            tokio::spawn(async move {
+                shared.tell(match client.contacts().is_on_whatsapp(&[Jid::pn(&number)]).await.as_deref() {
+                    // WhatsApp may know them under a slightly different number than the one typed.
+                    Ok([one]) if one.is_registered => Update::Number(person(&client, one.pn_jid.as_ref().unwrap_or(&one.jid)).await),
+                    Ok([one]) if one.contact_error.is_none() => Update::Notice(format!("+{number} is not on WhatsApp.")),
+                    _ => Update::Notice(format!("Could not look for +{number}. Try again.")),
+                });
+            });
         }
         Order::Seen(jid) => {
             shared.change(|s| s.see_status(&jid));

@@ -1260,6 +1260,16 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             }
         }
         Update::Notice(why) => app.notice = why,
+        Update::Number(jid) => {
+            app.notice.clear();
+            if app.chats.iter().any(|chat| chat.jid == jid) {
+                return self::update(app, Msg::Goto(jid, None));
+            }
+            (app.page, app.story, app.tab) = (None, None, Tab::Chats);
+            // As in the list of chats, a name they gave themselves does not count.
+            let name = app.store.name(&jid).filter(|name| !name.starts_with('~')).unwrap_or_else(|| store::number(&jid));
+            return open(app, Chat { jid, name, ..Default::default() }, None);
+        }
         Update::NewPhoto(jid) => {
             let pic = Pic::Avatar(jid);
             app.failed.remove(&pic);
@@ -2385,6 +2395,19 @@ mod tests {
         assert_eq!(hand.opened.take().as_deref(), Some("https://example.com/page"));
         hand.act(&mut app, at(642.0), std::slice::from_ref(&press));
         hand.act(&mut app, at(1100.0), std::slice::from_ref(&release));
+        // A link to a number opens the chat here, not the browser.
+        let link = |number: &str| Msg::Files(files::Msg::Link(format!("wa.me/{number}")));
+        let (orders, mut inbox) = futures::channel::mpsc::unbounded();
+        app.orders = Some(orders);
+        let _ = update(&mut app, link("6281234567890"));
+        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|order| matches!(order, Order::Number(number) if number == "6281234567890")));
+        let _ = update(&mut app, Msg::Wa(Update::Number("6281234567890@s.whatsapp.net".into())));
+        assert_eq!(app.open.as_ref().map(|chat| chat.name.as_str()), Some("+6281234567890"));
+        app.draft = "hi".into();
+        let _ = update(&mut app, Msg::Send);
+        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|order| matches!(order, Order::Send { chat, .. } if chat == "6281234567890@s.whatsapp.net")));
+        app.orders = None;
+        let _ = update(&mut app, Msg::Goto(jid.into(), None));
         hand.act(&mut app, Point::new(1200.0, 300.0), &[press, release]);
         hand.copied.0.clear();
         hand.act(&mut app, at(720.0), &copy);
