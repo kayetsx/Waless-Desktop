@@ -1,0 +1,3 @@
+# GNU toolchain: the MSVC one needs the Windows SDK, which is not installed on this PC
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"

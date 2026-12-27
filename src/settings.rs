@@ -1,0 +1,144 @@
+//! What the user can change, kept in `%LOCALAPPDATA%\Waless\settings.json`.
+
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use serde::{Deserialize, Serialize};
+
+use crate::theme::{Theme, presets};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The colors in use, including edits not yet saved as a theme.
+    pub theme: Theme,
+    pub saved: Vec<Theme>,
+    /// Interface size in percent.
+    pub size: u16,
+    pub notify: bool,
+    /// Closing the window leaves Waless running beside the clock.
+    pub tray: bool,
+    /// My own key for searching GIFs on GIPHY; empty until I add one.
+    pub giphy: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new() }
+    }
+}
+
+/// `--demo` shows made-up chats in a throwaway folder and never connects.
+pub fn demo() -> bool {
+    std::env::args().any(|a| a == "--demo")
+}
+
+pub fn data_dir() -> PathBuf {
+    if demo() {
+        return std::env::temp_dir().join(format!("waless-demo-{}", std::process::id()));
+    }
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Waless")
+}
+
+impl Settings {
+    /// Never fails: a broken file is set aside and the defaults are used.
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("settings.json");
+        let Ok(text) = fs::read_to_string(&path) else { return Self::default() };
+        match serde_json::from_str::<Self>(&text) {
+            Ok(mut settings) => {
+                settings.size = settings.size.clamp(80, 150);
+                settings
+            }
+            Err(_) => {
+                let _ = fs::rename(&path, dir.join("settings.broken.json"));
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        // Write beside it and rename, so a crash cannot leave half a file.
+        let temp = dir.join("settings.json.tmp");
+        fs::write(&temp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(temp, dir.join("settings.json"))
+    }
+
+    /// The stored theme that the current colors started from.
+    fn original(&self) -> Option<Theme> {
+        presets().into_iter().chain(self.saved.iter().cloned()).find(|t| t.name == self.theme.name)
+    }
+
+    pub fn edited(&self) -> bool {
+        self.original().is_none_or(|t| t != self.theme)
+    }
+
+    pub fn reset(&mut self) {
+        self.theme = self.original().unwrap_or_else(|| Self::default().theme);
+    }
+
+    /// Saves the current colors under `name`, replacing a saved theme of that name.
+    pub fn save_theme(&mut self, name: &str) -> Result<(), &'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Type a name for the theme first.");
+        }
+        if name.chars().count() > 30 {
+            return Err("Use a name of 30 letters or fewer.");
+        }
+        if presets().iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
+            return Err("That name belongs to a built-in theme. Pick another.");
+        }
+        self.theme.name = name.into();
+        self.saved.retain(|t| t.name != name);
+        self.saved.push(self.theme.clone());
+        Ok(())
+    }
+
+    pub fn delete_theme(&mut self, name: &str) {
+        self.saved.retain(|t| t.name != name);
+        if self.theme.name == name {
+            self.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Hex;
+
+    #[test]
+    fn themes_save_reset_and_delete() {
+        let mut s = Settings::default();
+        assert!(!s.edited());
+        s.theme.colors[0] = Hex(0x123456);
+        assert!(s.edited());
+        assert!(s.save_theme("  ").is_err());
+        assert!(s.save_theme("dark").is_err());
+        s.save_theme(" Mine ").unwrap();
+        s.save_theme("Mine").unwrap();
+        assert_eq!(s.saved.len(), 1);
+        assert!(!s.edited());
+        s.theme.colors[0] = Hex(0);
+        s.reset();
+        assert_eq!(s.theme.colors[0], Hex(0x123456));
+        s.delete_theme("Mine");
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn file_round_trips_and_broken_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("waless-settings-{}", std::process::id()));
+        let mut s = Settings::default();
+        s.theme.colors[3] = Hex(0xabcdef);
+        s.size = 120;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        fs::write(dir.join("settings.json"), "{ broken").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        assert_eq!(fs::read_to_string(dir.join("settings.broken.json")).unwrap(), "{ broken");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,1714 @@
+mod actions;
+mod icon;
+mod keys;
+mod menu;
+mod moving;
+mod settings;
+mod smooth;
+mod stickers;
+mod story;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::channel::mpsc::UnboundedSender;
+use iced::widget::image::Handle;
+use iced::widget::{button, column, container, hover, image, mouse_area, opaque, qr_code, responsive, row, scrollable, sensor, space, stack, text, text_input};
+use iced::{Border, Center, Color, ContentFit, Element, Fill, Font, Right, Size, Subscription, Task, Theme, window};
+use iced::keyboard::{self, key::Named};
+use iced::widget::tooltip::Position;
+use jiff::tz::TimeZone;
+
+use self::icon::{icon_button, labeled};
+use self::moving::{Reel, moving};
+use self::smooth::smooth;
+use crate::media::{self, Cached, Pic, Pixels};
+use crate::settings::{Settings, data_dir, demo};
+use crate::store::{self, Chat, Kind, List, Message, Poster, Store};
+use crate::theme::{self, Colors};
+use crate::tray;
+use crate::video as player;
+use crate::giphy;
+use crate::wa::{self, Order, Update};
+
+const PAGE: u32 = 50;
+/// The widest a picture is drawn in a chat, and in the full view.
+const SMALL: u32 = 320;
+const LARGE: u32 = 1600;
+/// The longest side of a sticker or GIF in memory.
+const STICKER: u32 = 220;
+
+/// Backgrounds for a text status; white words are readable on all of them.
+const BACKGROUNDS: [u32; 6] = [0x5b3fd6, 0x1f6f5c, 0x1d5fa8, 0xa8324a, 0x8a4b12, 0x2b2b38];
+
+/// A status being written.
+#[derive(Default)]
+struct Composer {
+    text: String,
+    color: usize,
+    photo: Option<PathBuf>,
+    preview: Option<Handle>,
+    /// Who it would go to, or why it cannot be posted.
+    audience: Option<Result<String, String>>,
+    posting: bool,
+    notice: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tab {
+    Chats,
+    Status,
+    Communities,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Filter {
+    All,
+    Unread,
+    Favorites,
+    Groups,
+    /// One of my own lists, by its id.
+    List(String),
+}
+
+enum Link {
+    /// Not connecting; the text says why, if something went wrong.
+    Off(String),
+    Starting,
+    Qr(qr_code::Data),
+    Online,
+    Offline,
+}
+
+struct App {
+    store: Store,
+    link: Link,
+    linked: bool,
+    orders: Option<UnboundedSender<Order>>,
+    closing: bool,
+    /// Told once per run that closing only hides the window.
+    told: bool,
+    focused: bool,
+    tab: Tab,
+    chats: Vec<Chat>,
+    /// Showing the archived chats.
+    archive: bool,
+    /// Contacts that match the search.
+    contacts: Vec<Chat>,
+    posters: Vec<Poster>,
+    poster: Option<Poster>,
+    composer: Composer,
+    /// In a narrow window: showing the composer instead of the list.
+    composing: bool,
+    open: Option<Chat>,
+    messages: Vec<Message>,
+    limit: u32,
+    search: String,
+    filter: Filter,
+    draft: String,
+    /// Words typed in other chats and not sent.
+    drafts: HashMap<String, String>,
+    /// Photos and videos that go with the next words.
+    attached: Vec<(PathBuf, Handle)>,
+    /// The sticker and emoji panel, while it is open.
+    panel: Option<stickers::Panel>,
+    /// Chats whose lost pictures my phone was already asked for.
+    recovered: HashSet<String>,
+    /// Communities showing all their groups.
+    expanded: HashSet<String>,
+    /// The name of a community being created.
+    naming: Option<String>,
+    /// The menu of a message, while it is open.
+    actions: Option<actions::Menu>,
+    /// The message my next words answer.
+    replying: Option<Message>,
+    /// The pinned message of the open chat: its id and text.
+    pinned: Option<(String, String)>,
+    /// The menu of a right-clicked chat, while it is open.
+    menu: Option<menu::Menu>,
+    blocked: HashSet<String>,
+    lists: Vec<List>,
+    /// Why the last thing I asked for did not work.
+    notice: String,
+    pictures: HashMap<Pic, Handle>,
+    /// Stickers and GIFs that move now, and those that should.
+    moving: HashMap<Pic, Arc<Reel>>,
+    playing: HashSet<Pic>,
+    /// Pictures being fetched or decoded.
+    asked: HashSet<Pic>,
+    /// Downloads that did not work, and people without a photo.
+    failed: HashSet<Pic>,
+    /// A photo shown over the whole window.
+    viewer: Option<Handle>,
+    /// The file of that photo.
+    viewing: Option<PathBuf>,
+    /// Someone's status, over the whole window.
+    story: Option<story::Story>,
+    settings: Settings,
+    /// The Settings page, while it is open.
+    page: Option<settings::Page>,
+}
+
+#[derive(Debug, Clone)]
+enum Msg {
+    Connect,
+    Wa(Update),
+    Focus(bool),
+    Close,
+    Tray(tray::Event),
+    Compose,
+    StatusText(String),
+    StatusColor(usize),
+    PickPhoto,
+    Picked(Option<(PathBuf, Option<Pixels>)>),
+    DropPhoto,
+    Post,
+    Tab(Tab),
+    Archive(bool),
+    Poster(Poster),
+    Open(Chat),
+    SetArchived(String, bool),
+    SetPinned(String, bool),
+    Panel(stickers::Msg),
+    Menu(menu::Msg),
+    Actions(actions::Msg),
+    Unreply,
+    Recover,
+    Expand(String),
+    Naming(Option<String>),
+    Create,
+    /// A picture came into view; `fetch` allows downloading it.
+    Need { pic: Pic, fetch: bool },
+    Decoded(Pic, Option<Pixels>),
+    /// A sticker or GIF came into view, or left it.
+    Play(Pic),
+    Rest(Pic),
+    Moving(Pic, Vec<(Pixels, u32)>),
+    View(Pic),
+    Viewing(Option<Pixels>),
+    CloseView,
+    Story(story::Msg),
+    Key(Named),
+    Shortcut(keys::Do),
+    /// Choose a photo or video to send.
+    Attach,
+    /// Files to send, each with its preview if it can be sent.
+    Attached(Vec<(PathBuf, Option<Pixels>)>),
+    Detach(usize),
+    Resized,
+    Older,
+    Back,
+    Search(String),
+    Filter(Filter),
+    Draft(String),
+    Send,
+    Retry(String),
+    ShowSettings,
+    Settings(settings::Msg),
+}
+
+/// Noto Color Emoji, free to ship. Only the parts that are used take up memory.
+const EMOJI: &[u8] = include_bytes!("../../assets/emoji.ttf");
+
+/// Draws emoji with Noto, or with the font the user put in the data folder, instead of the one from Windows.
+fn use_emoji(own: &std::path::Path) {
+    use iced::advanced::graphics::text::{cosmic_text::fontdb::Source, font_system};
+    let mut fonts = font_system().write().unwrap_or_else(|e| e.into_inner());
+    let db = fonts.raw().db_mut();
+    let Some(old) = db.faces().find(|f| f.families.iter().any(|(name, _)| name == "Segoe UI Emoji")).cloned() else { return };
+    let new = match own.is_file().then(|| db.load_font_source(Source::File(own.into()))) {
+        Some(ids) if !ids.is_empty() => ids,
+        _ => db.load_font_source(Source::Binary(Arc::new(EMOJI))),
+    };
+    let Some(face) = new.first().and_then(|id| db.face(*id)).cloned() else { return };
+    // Text falls back to emoji by this name, so the new font takes it over.
+    db.remove_face(old.id);
+    for id in new {
+        db.remove_face(id);
+    }
+    db.push_face_info(iced::advanced::graphics::text::cosmic_text::fontdb::FaceInfo { source: face.source, index: face.index, ..old });
+}
+
+pub fn run() -> iced::Result {
+    use_emoji(&data_dir().join("emoji.ttf"));
+    iced::application(boot, update, view)
+        .title("Waless")
+        .theme(|app: &App| {
+            let c = app.settings.theme.colors();
+            Theme::custom(app.settings.theme.name.clone(), iced::theme::Palette {
+                background: c.background,
+                text: c.text,
+                primary: c.accent,
+                ..Theme::Dark.palette()
+            })
+        })
+        .scale_factor(|app: &App| f32::from(app.settings.size) / 100.0)
+        .subscription(subscription)
+        .default_font(Font::with_name("Segoe UI"))
+        .window(window::Settings {
+            size: (1100.0, 720.0).into(),
+            icon: window::icon::from_rgba(crate::logo::logo(64), 64, 64).ok(),
+            // Closing first lets the connection save its keys.
+            exit_on_close_request: false,
+            ..Default::default()
+        })
+        .run()
+}
+
+fn boot() -> (App, Task<Msg>) {
+    let mut app = new(Store::open(&data_dir()).expect("main opened this database a moment ago"), Settings::load(&data_dir()));
+    let _ = std::fs::remove_dir_all(media::gifs_dir());
+    app.reload();
+    if demo() && let Some(first) = app.chats.first() {
+        let open = Msg::Open(first.clone());
+        return (app, Task::done(open));
+    }
+    (app, Task::none())
+}
+
+fn new(store: Store, settings: Settings) -> App {
+    let linked = store.linked();
+    App {
+        store,
+        link: if linked { Link::Starting } else { Link::Off(String::new()) },
+        linked: linked || demo(),
+        orders: None,
+        closing: false,
+        told: false,
+        focused: true,
+        tab: Tab::Chats,
+        chats: Vec::new(),
+        archive: false,
+        contacts: Vec::new(),
+        posters: Vec::new(),
+        poster: None,
+        composer: Composer::default(),
+        composing: false,
+        open: None,
+        messages: Vec::new(),
+        limit: PAGE,
+        search: String::new(),
+        filter: Filter::All,
+        draft: String::new(),
+        drafts: HashMap::new(),
+        attached: Vec::new(),
+        panel: None,
+        recovered: HashSet::new(),
+        expanded: HashSet::new(),
+        naming: None,
+        actions: None,
+        replying: None,
+        pinned: None,
+        menu: None,
+        blocked: HashSet::new(),
+        lists: Vec::new(),
+        notice: String::new(),
+        pictures: HashMap::new(),
+        moving: HashMap::new(),
+        playing: HashSet::new(),
+        asked: HashSet::new(),
+        failed: HashSet::new(),
+        viewer: None,
+        viewing: None,
+        story: None,
+        settings,
+        page: None,
+    }
+}
+
+fn subscription(app: &App) -> Subscription<Msg> {
+    let connection = match app.link {
+        Link::Off(_) => Subscription::none(),
+        _ => Subscription::run(wa::connect).map(Msg::Wa),
+    };
+    let beat = if app.story.as_ref().is_some_and(|s| !s.paused) { Subscription::run(story::ticks).map(Msg::Story) } else { Subscription::none() };
+    let window = iced::event::listen_with(|event, taken, _| match event {
+        iced::Event::Window(window::Event::Resized(_)) => Some(Msg::Resized),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(key), .. }) if taken == iced::event::Status::Ignored => {
+            Some(Msg::Key(key))
+        }
+        iced::Event::Window(window::Event::Focused) => Some(Msg::Focus(true)),
+        iced::Event::Window(window::Event::Unfocused) => Some(Msg::Focus(false)),
+        iced::Event::Window(window::Event::CloseRequested) => Some(Msg::Close),
+        _ => None,
+    });
+    Subscription::batch([connection, window, beat, Subscription::run(tray::events).map(Msg::Tray)])
+}
+
+fn to_end() -> Task<Msg> {
+    // The list is anchored at the bottom, so its start is the newest message.
+    iced::widget::operation::snap_to("messages", scrollable::RelativeOffset::START)
+}
+
+impl App {
+    fn order(&self, order: Order) -> bool {
+        self.orders.as_ref().is_some_and(|o| o.unbounded_send(order).is_ok())
+    }
+
+    /// Like `order`, but says so when Waless is not connected.
+    fn ask(&mut self, order: Order) -> bool {
+        let sent = self.order(order);
+        self.notice = if sent { String::new() } else { "Not connected. Try again when Waless is online.".into() };
+        sent
+    }
+
+    /// Reads the chats and the open conversation again.
+    fn reload(&mut self) {
+        match self.store.chats() {
+            Ok(chats) => self.chats = chats,
+            Err(problem) => {
+                self.link = Link::Off(format!("Could not read chats: {problem}"));
+                return;
+            }
+        }
+        self.lists = self.store.lists().unwrap_or_default();
+        if let Filter::List(id) = &self.filter
+            && !self.lists.iter().any(|list| list.id == *id)
+        {
+            self.filter = Filter::All;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        self.posters = self.store.posters(now).unwrap_or_default();
+        if self.tab == Tab::Status {
+            let poster = self.poster.as_ref();
+            self.messages = poster.map(|p| self.store.status_of(&p.jid, now).unwrap_or_default()).unwrap_or_default();
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        if let Some(fresh) = self.chats.iter().find(|c| c.jid == open.jid) {
+            *open = fresh.clone();
+        }
+        self.messages = self.store.messages(&open.jid, self.limit).unwrap_or_default();
+        self.pinned = self.store.pinned(&open.jid);
+        self.mark_read();
+    }
+
+    /// Tells people their messages were read, only while I can actually see them.
+    /// Closes the open chat and keeps the words that were not sent.
+    fn leave(&mut self) {
+        let draft = std::mem::take(&mut self.draft);
+        if let Some(chat) = self.open.take()
+            && !draft.trim().is_empty()
+        {
+            self.drafts.insert(chat.jid, draft);
+        }
+        (self.panel, self.actions, self.replying) = (None, None, None);
+        self.attached.clear();
+    }
+
+    fn mark_read(&self) {
+        if self.focused
+            && self.page.is_none()
+            && self.tab != Tab::Status
+            && let Some(open) = &self.open
+            && (open.unread > 0 || open.marked)
+        {
+            self.order(Order::Read(open.jid.clone()));
+        }
+    }
+
+    /// Shows a picture from disk, or asks for it.
+    fn need(&mut self, pic: Pic, fetch: bool) -> Task<Msg> {
+        // My own status row has no profile photo to look up.
+        if self.pictures.contains_key(&pic) || self.asked.contains(&pic) || pic == Pic::Avatar(store::STATUS.into()) {
+            return Task::none();
+        }
+        let cached = if matches!(pic, Pic::Gif { .. }) { Cached::Yes } else { pic.cached() }; // `load` gets those
+        match cached {
+            Cached::Yes if matches!(pic, Pic::Video { .. }) => {
+                if std::process::Command::new("explorer").arg(pic.path()).spawn().is_err() {
+                    self.failed.insert(pic);
+                }
+                Task::none()
+            }
+            Cached::Yes => {
+                self.asked.insert(pic.clone());
+                let file = pic.clone();
+                Task::perform(async move { load(&file, SMALL) }, move |pixels| Msg::Decoded(pic.clone(), pixels))
+            }
+            Cached::No if fetch && self.order(Order::Fetch(pic.clone())) => {
+                self.failed.remove(&pic);
+                self.asked.insert(pic);
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Asks my phone for pictures of the open chat that an early version did not keep.
+    fn recover(&mut self) {
+        if let Some(chat) = self.open.as_ref().map(|c| c.jid.clone())
+            && matches!(self.link, Link::Online)
+            && self.order(Order::Recover(chat.clone()))
+        {
+            self.recovered.insert(chat);
+        }
+    }
+
+    /// Pictures of the chat being left are only taking up memory.
+    fn forget_pictures(&mut self) {
+        self.pictures.retain(|pic, _| matches!(pic, Pic::Avatar(_)));
+        self.asked.retain(|pic| matches!(pic, Pic::Avatar(_)));
+        self.moving.clear();
+        self.playing.clear();
+    }
+}
+
+/// Reads previews on a thread of its own, because dialogs, the clipboard and videos block.
+fn attaching(files: impl FnOnce() -> Vec<PathBuf> + Send + 'static) -> Task<Msg> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let preview = |file: PathBuf| {
+            let small = if media::is_video(&file) {
+                player::frames(&file, SMALL, 1).pop().map(|(pixels, _)| pixels)
+            } else {
+                std::fs::read(&file).ok().and_then(|bytes| media::decode(&bytes, SMALL))
+            };
+            (file, small)
+        };
+        // Copying a whole folder by mistake should not fill the window.
+        tx.send(files().into_iter().take(10).map(preview).collect())
+    });
+    Task::perform(rx, |found| Msg::Attached(found.unwrap_or_default()))
+}
+
+fn attach() -> Task<Msg> {
+    attaching(|| tray::pick_photo(true).into_iter().collect())
+}
+
+fn paste() -> Task<Msg> {
+    attaching(|| match tray::pasted() {
+        Some(tray::Pasted::Files(files)) => files,
+        Some(tray::Pasted::Picture(bytes)) => {
+            // In the folder that is emptied at each start.
+            let file = media::gifs_dir().join(format!("pasted-{}.png", jiff::Timestamp::now().as_millisecond()));
+            let saved = std::fs::create_dir_all(media::gifs_dir()).is_ok() && media::from_clipboard(&bytes).is_some_and(|png| std::fs::write(&file, png).is_ok());
+            if saved { vec![file] } else { Vec::new() }
+        }
+        None => Vec::new(),
+    })
+}
+
+fn quit() -> Task<Msg> {
+    tray::remove();
+    iced::exit()
+}
+
+fn load(pic: &Pic, side: u32) -> Option<Pixels> {
+    if let Pic::Gif { url, .. } = pic
+        && !matches!(pic.cached(), Cached::Yes)
+    {
+        pic.store(&giphy::download(url)?).ok()?;
+    }
+    if matches!(pic, Pic::Loop { .. }) {
+        return player::frames(&pic.path(), STICKER, 1).pop().map(|first| first.0);
+    }
+    let bytes = std::fs::read(pic.path()).ok()?;
+    match pic {
+        Pic::Avatar(_) => media::decode_avatar(&bytes),
+        // Stickers are WebP and keep their shape.
+        Pic::Media { .. } if side == SMALL && media::ending(&bytes) != "webp" => media::decode_photo(&bytes),
+        Pic::Sticker(_) | Pic::Gif { .. } => media::decode(&bytes, STICKER.min(side)),
+        _ => media::decode(&bytes, side),
+    }
+}
+
+/// Reads all frames of something that may move.
+fn play(pic: Pic) -> Task<Msg> {
+    let file = pic.clone();
+    let read = async move {
+        match file {
+            Pic::Loop { .. } => player::frames(&file.path(), STICKER, media::MOST),
+            _ => std::fs::read(file.path()).map(|bytes| media::frames(&bytes, STICKER)).unwrap_or_default(),
+        }
+    };
+    Task::perform(read, move |frames| Msg::Moving(pic.clone(), frames))
+}
+
+fn handle(p: Pixels) -> Handle {
+    Handle::from_rgba(p.width, p.height, p.rgba)
+}
+
+fn update(app: &mut App, msg: Msg) -> Task<Msg> {
+    match msg {
+        Msg::Connect => app.link = Link::Starting,
+        Msg::Wa(update) => return on_wa(app, update),
+        Msg::Focus(focused) => {
+            app.focused = focused;
+            app.mark_read();
+        }
+        Msg::Close if app.settings.tray && app.linked && tray::ready() && !app.closing => {
+            app.focused = false;
+            app.menu = None;
+            app.actions = None;
+            app.story = None;
+            if !app.told {
+                app.told = true;
+                tray::notify("Waless is still running", "New messages keep arriving. To quit, right-click its icon beside the clock.", None);
+            }
+            return window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden));
+        }
+        Msg::Close | Msg::Tray(tray::Event::Quit) => {
+            if matches!(app.link, Link::Off(_)) || app.closing {
+                return quit();
+            }
+            app.closing = true;
+            app.orders = None; // ends the connection, which answers with Closed
+        }
+        Msg::Tray(tray::Event::Open(chat)) => {
+            let show = window::latest().and_then(|id| {
+                Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)])
+            });
+            let chat = chat.and_then(|jid| app.chats.iter().find(|c| c.jid == jid).cloned());
+            let Some(chat) = chat else { return show };
+            app.page = None;
+            app.viewer = None;
+            app.story = None;
+            app.tab = Tab::Chats;
+            return Task::batch([show, update(app, Msg::Open(chat))]);
+        }
+        Msg::Tab(tab) => {
+            app.page = None;
+            app.tab = tab;
+            app.notice.clear();
+            app.archive = false;
+            app.composing = false;
+            app.reload();
+            if tab == Tab::Status {
+                app.order(Order::Audience);
+            }
+            return to_end();
+        }
+        Msg::Compose => {
+            app.composing = true;
+            app.poster = None;
+            app.order(Order::Audience);
+            app.reload();
+        }
+        Msg::StatusText(text) => app.composer.text = text,
+        Msg::StatusColor(i) => app.composer.color = i,
+        Msg::PickPhoto => {
+            // The picker blocks, so it gets a thread of its own.
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(tray::pick_photo(false).map(|path| {
+                    let preview = std::fs::read(&path).ok().and_then(|bytes| media::decode(&bytes, SMALL));
+                    (path, preview)
+                }));
+            });
+            return Task::perform(rx, |picked| Msg::Picked(picked.ok().flatten()));
+        }
+        Msg::Picked(None) => {}
+        Msg::Picked(Some((path, Some(preview)))) => {
+            app.composer.notice.clear();
+            app.composer.preview = Some(handle(preview));
+            app.composer.photo = Some(path);
+        }
+        Msg::Picked(Some((_, None))) => app.composer.notice = "Could not read that photo. Try a JPG, PNG or WebP file.".into(),
+        Msg::DropPhoto => (app.composer.photo, app.composer.preview) = (None, None),
+        Msg::Post => {
+            let status = &app.composer;
+            let text = status.text.trim().to_string();
+            let (color, photo) = (BACKGROUNDS[status.color], status.photo.clone());
+            if !status.posting && (!text.is_empty() || photo.is_some()) {
+                app.composer.posting = app.order(Order::Post { text, color, photo });
+                app.composer.notice = if app.composer.posting { String::new() } else { "Not connected. Try again when Waless is online.".into() };
+            }
+        }
+        Msg::Archive(show) => app.archive = show,
+        Msg::Poster(poster) if poster.jid != store::STATUS => return story::open(app, poster),
+        Msg::Poster(poster) => {
+            app.composing = false;
+            app.poster = Some(poster);
+            app.forget_pictures();
+            app.reload();
+            return to_end();
+        }
+        Msg::SetArchived(chat, on) => {
+            app.order(Order::Archive(chat, on));
+        }
+        Msg::SetPinned(chat, on) => {
+            app.order(Order::Pin(chat, on));
+        }
+        Msg::Panel(msg) => return stickers::update(app, msg),
+        Msg::Actions(msg) => return actions::update(app, msg),
+        Msg::Unreply => app.replying = None,
+        Msg::Menu(msg) => return menu::update(app, msg),
+        Msg::Recover => app.recover(),
+        Msg::Expand(community) => {
+            if !app.expanded.remove(&community) {
+                app.expanded.insert(community);
+            }
+        }
+        Msg::Naming(name) => app.naming = name,
+        Msg::Create => {
+            if let Some(name) = app.naming.as_ref().map(|n| n.trim().to_string())
+                && !name.is_empty()
+            {
+                let sent = app.order(Order::Community(name));
+                app.notice = if sent { String::new() } else { "Not connected. Try again when Waless is online.".into() };
+                if sent {
+                    app.naming = None;
+                }
+            }
+        }
+        Msg::Need { pic, fetch } => return app.need(pic, fetch),
+        Msg::Decoded(pic, pixels) => {
+            app.asked.remove(&pic);
+            if let Some(pixels) = pixels {
+                app.pictures.insert(pic.clone(), handle(pixels));
+                if app.playing.contains(&pic) {
+                    return play(pic);
+                }
+            } else if matches!(pic, Pic::Avatar(_)) {
+                app.failed.insert(pic);
+            }
+        }
+        Msg::Play(pic) => {
+            app.playing.insert(pic.clone());
+            return if app.moving.contains_key(&pic) {
+                Task::none()
+            } else if app.pictures.contains_key(&pic) {
+                play(pic)
+            } else {
+                app.need(pic, true)
+            };
+        }
+        Msg::Rest(pic) => {
+            app.playing.remove(&pic);
+            app.moving.remove(&pic);
+        }
+        Msg::Moving(pic, frames) => {
+            if app.playing.contains(&pic)
+                && let Some(reel) = Reel::new(frames)
+            {
+                app.moving.insert(pic, reel);
+            }
+        }
+        Msg::View(pic) => {
+            app.viewing = Some(pic.path());
+            return Task::perform(async move { load(&pic, LARGE) }, Msg::Viewing);
+        }
+        Msg::Viewing(pixels) => app.viewer = pixels.map(handle),
+        Msg::CloseView => app.viewer = None,
+        Msg::Story(msg) => return story::update(app, msg),
+        Msg::Resized => {
+            if let Some(story) = &mut app.story {
+                story.resized();
+            }
+        }
+        Msg::Shortcut(what) => return keys::update(app, what),
+        Msg::Attach => return attach(),
+        Msg::Attached(found) => {
+            if found.iter().any(|(_, preview)| preview.is_none()) {
+                app.notice = "Waless can send JPG, PNG and WebP photos and MP4 videos.".into();
+            }
+            if app.open.is_some() {
+                app.attached.extend(found.into_iter().filter_map(|(file, preview)| Some((file, handle(preview?)))));
+                return iced::widget::operation::focus("draft");
+            }
+        }
+        Msg::Detach(i) => {
+            if i < app.attached.len() {
+                app.attached.remove(i);
+            }
+        }
+        Msg::Key(key) => {
+            let msg = match key {
+                Named::ArrowLeft => story::Msg::Step(-1),
+                Named::ArrowRight => story::Msg::Step(1),
+                Named::Space => story::Msg::Pause,
+                _ => return Task::none(),
+            };
+            return story::update(app, msg);
+        }
+        Msg::Open(chat) => {
+            app.leave();
+            app.draft = app.drafts.remove(&chat.jid).unwrap_or_default();
+            app.open = Some(chat);
+            app.forget_pictures();
+            app.limit = PAGE;
+            app.messages.clear();
+            app.reload();
+            if app.messages.iter().any(lost) && app.open.as_ref().is_some_and(|chat| !app.recovered.contains(&chat.jid)) {
+                app.recover();
+            }
+            return to_end();
+        }
+        Msg::Older => {
+            app.limit += PAGE;
+            app.reload();
+        }
+        Msg::Back => {
+            app.leave();
+            app.poster = None;
+            app.composing = false;
+        }
+        Msg::Search(s) => {
+            app.contacts = match s.trim() {
+                "" => Vec::new(),
+                search => app.store.contacts(search).unwrap_or_default(),
+            };
+            app.search = s;
+        }
+        Msg::Filter(f) => app.filter = f,
+        Msg::Draft(s) => app.draft = s,
+        Msg::Send => {
+            let text = app.draft.trim();
+            if !app.attached.is_empty() {
+                let Some(chat) = app.open.as_ref().map(|c| c.jid.clone()) else { return Task::none() };
+                let files = app.attached.iter().map(|(file, _)| file.clone()).collect();
+                let order = Order::Files { chat, files, text: text.into(), about: app.replying.as_ref().map(|m| m.id.clone()) };
+                if app.ask(order) {
+                    app.attached.clear();
+                    app.replying = None;
+                    app.draft.clear();
+                }
+                return to_end();
+            }
+            if let Some(chat) = app.open.as_ref().map(|c| c.jid.clone())
+                && !text.is_empty()
+                && app.order(Order::Send { chat, text: text.into(), about: app.replying.as_ref().map(|m| m.id.clone()) })
+            {
+                app.replying = None;
+                app.draft.clear();
+                return to_end();
+            }
+        }
+        Msg::Retry(id) => {
+            let chat = if app.tab == Tab::Status { Some(store::STATUS.into()) } else { app.open.as_ref().map(|c| c.jid.clone()) };
+            if let Some(chat) = chat {
+                app.order(Order::Retry { chat, id });
+            }
+        }
+        Msg::ShowSettings => app.page = Some(settings::Page::new(&app.settings)),
+        Msg::Settings(msg) => {
+            if matches!(msg, settings::Msg::LogOut) {
+                app.order(Order::LogOut);
+            }
+            if let Some(page) = &mut app.page {
+                page.update(&mut app.settings, msg);
+            }
+        }
+    }
+    Task::none()
+}
+
+fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
+    match update {
+        Update::Ready(orders) if !app.closing => app.orders = Some(orders),
+        Update::Ready(_) => {}
+        Update::Qr(code) => match qr_code::Data::new(code) {
+            Ok(data) => app.link = Link::Qr(data),
+            Err(problem) => app.link = Link::Off(format!("Could not draw the QR code: {problem}")),
+        },
+        Update::Online => {
+            app.link = Link::Online;
+            app.linked = true;
+        }
+        Update::Offline => {
+            if app.linked {
+                app.link = Link::Offline;
+            }
+        }
+        Update::Changed => app.reload(),
+        Update::Fetched(pic) => {
+            if let Some(task) = story::fetched(app, &pic) {
+                return task;
+            }
+            let wanted = app.asked.remove(&pic);
+            if matches!(pic.cached(), Cached::No) {
+                if !matches!(pic, Pic::Avatar(_)) {
+                    app.failed.insert(pic);
+                }
+            } else if wanted {
+                // A video opens only if its chat is still the one on screen.
+                return app.need(pic, false);
+            }
+        }
+        Update::Notify { chat, title, body } => {
+            if app.settings.notify && !app.focused {
+                tray::notify(&title, &body, Some(chat));
+            }
+        }
+        Update::Audience(who) => app.composer.audience = Some(who),
+        Update::Posted(Ok(())) => {
+            let audience = app.composer.audience.take();
+            app.composer = Composer { audience, notice: "Posting. It appears under My status.".into(), ..Default::default() };
+        }
+        Update::Posted(Err(why)) => {
+            app.composer.posting = false;
+            app.composer.notice = why;
+        }
+        Update::Blocked(people) => app.blocked = people.into_iter().collect(),
+        Update::Notice(why) => app.notice = why,
+        Update::NewPhoto(jid) => {
+            let pic = Pic::Avatar(jid);
+            app.failed.remove(&pic);
+            app.pictures.remove(&pic);
+            app.asked.remove(&pic);
+            return app.need(pic, true);
+        }
+        Update::LoggedOut { confirmed } => {
+            app.linked = false;
+            app.page = None;
+            app.stop(if confirmed {
+                "You are logged out. Scan a new QR code to continue.".into()
+            } else {
+                "Logged out on this PC, but WhatsApp did not confirm it. On your phone, remove Waless under Linked devices.".into()
+            });
+        }
+        Update::Stopped(why) => app.stop(why),
+        Update::Closed => {
+            if app.closing {
+                return quit();
+            }
+        }
+    }
+    Task::none()
+}
+
+impl App {
+    fn stop(&mut self, why: String) {
+        self.orders = None;
+        if !self.closing {
+            self.link = Link::Off(why);
+        }
+    }
+}
+
+fn view(app: &App) -> Element<'_, Msg> {
+    keys::keys(screen(app))
+}
+
+fn screen(app: &App) -> Element<'_, Msg> {
+    if let Some(story) = &app.story {
+        return story::view(app, story);
+    }
+    if let Some(menu) = &app.actions {
+        return stack![window_view(app), responsive(move |size| actions::view(app, menu, size, app.settings.theme.colors()))].into();
+    }
+    if let Some(menu) = &app.menu {
+        return stack![window_view(app), responsive(move |size| menu::view(app, menu, size, app.settings.theme.colors()))].into();
+    }
+    let Some(photo) = &app.viewer else { return window_view(app) };
+    let photo = container(image(photo.clone()).content_fit(ContentFit::Contain)).center(Fill).padding(24).style(fill(Color::BLACK.scale_alpha(0.88), 0.0));
+    let bar = app.viewing.as_ref().map(|file| actions::viewing(file.clone(), app.settings.theme.colors()));
+    stack![window_view(app), opaque(mouse_area(photo).on_press(Msg::CloseView))].push(bar).into()
+}
+
+fn window_view(app: &App) -> Element<'_, Msg> {
+    responsive(move |size| {
+        let c = app.settings.theme.colors();
+        let narrow = size.width < 700.0;
+        let mut panes = row![rail(app, c)];
+        if let Some(page) = &app.page {
+            let account = match (&app.link, app.linked) {
+                (_, false) => "No account is linked.",
+                (Link::Online, _) => "Linked and connected.",
+                _ => "Linked, not connected right now.",
+            };
+            let online = matches!(app.link, Link::Online);
+            return panes.push(page.view(&app.settings, account, online, c).map(Msg::Settings)).into();
+        }
+        if !app.linked {
+            return panes.push(login(app, c)).into();
+        }
+        let reading = if app.tab == Tab::Status { app.poster.is_some() || app.composing } else { app.open.is_some() };
+        if !narrow || !reading {
+            panes = panes.push(container(side(app, c)).width(if narrow { Fill } else { (size.width * 0.42).clamp(320.0, 540.0).into() }));
+        }
+        if !narrow || reading {
+            panes = panes.push(if app.tab == Tab::Status { status(app, c, narrow) } else { conversation(app, c, narrow) });
+        }
+        panes.into()
+    })
+    .into()
+}
+
+fn rgb(hex: u32) -> Color {
+    theme::Hex(hex).color()
+}
+
+fn fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        border: Border::default().rounded(radius),
+        ..Default::default()
+    }
+}
+
+fn pill<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>, on: bool, c: Colors, msg: M) -> Element<'a, M> {
+    button(text(label).size(13))
+        .padding([5, 12])
+        .style(move |_, _| button::Style {
+            background: Some(if on { c.accent } else { c.background }.into()),
+            text_color: if on { theme::ink(c.accent) } else { c.text },
+            border: Border::default().rounded(8),
+            ..Default::default()
+        })
+        .on_press(msg)
+        .into()
+}
+
+/// A list row that is highlighted when selected or hovered.
+fn row_style(selected: bool, c: Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: (selected || status == button::Status::Hovered).then(|| c.background.into()),
+        text_color: c.text,
+        border: Border::default().rounded(10),
+        ..Default::default()
+    }
+}
+
+fn rail(app: &App, c: Colors) -> Element<'_, Msg> {
+    let settings = app.page.is_some();
+    let tab = |code, name, tab| icon_button(code, name, !settings && app.tab == tab, c, Position::Right, Msg::Tab(tab));
+    container(column![
+        text("W").size(24).color(c.accent),
+        space().height(16),
+        tab(icon::CHATS, "Chats", Tab::Chats),
+        tab(icon::STATUS, "Status", Tab::Status),
+        tab(icon::COMMUNITY, "Communities", Tab::Communities),
+        space().height(Fill),
+        icon_button(icon::SETTINGS, "Settings", settings, c, Position::Right, Msg::ShowSettings),
+    ].spacing(6).align_x(Center))
+    .padding([16, 4])
+    .center_x(64)
+    .height(Fill)
+    .style(fill(c.background, 0.0))
+    .into()
+}
+
+fn login(app: &App, c: Colors) -> Element<'_, Msg> {
+    let mut card = column![text("Link your account").size(24)].spacing(16).align_x(Center).max_width(460);
+    card = match &app.link {
+        Link::Qr(data) => card
+            .push(container(qr_code(data).cell_size(5).style(|_| qr_code::Style { cell: Color::BLACK, background: Color::WHITE })).padding(14).style(fill(Color::WHITE, 12.0)))
+            .push(text("On your phone, open WhatsApp, go to Linked devices, choose Link a device, and scan this code. It changes every few moments.").center()),
+        Link::Off(why) => {
+            if !why.is_empty() {
+                card = card.push(text(why).center());
+            }
+            card.push(text("Waless is an unofficial app. WhatsApp's terms do not allow unofficial apps, and it can ban a number that uses one. Use a spare number first.").center())
+                .push(labeled(icon::QR, "Show QR code", true, c, Msg::Connect))
+        }
+        _ => card.push(text("Connecting to WhatsApp...")),
+    };
+    container(container(card).padding(32).style(fill(c.panel, 16.0))).center(Fill).into()
+}
+
+/// Someone's photo, or their first letter until there is one.
+fn avatar<'a>(app: &App, jid: &str, name: &str, size: u32, c: Colors) -> Element<'a, Msg> {
+    let pic = Pic::Avatar(jid.into());
+    let face: Element<_> = match app.pictures.get(&pic) {
+        Some(photo) => image(photo.clone()).width(size).height(size).into(),
+        None => {
+            let first = name.chars().find(|ch| ch.is_alphanumeric()).unwrap_or('?');
+            container(text(first.to_uppercase().to_string()).size(size as f32 * 0.4).color(theme::ink(c.accent)))
+                .center(size)
+                .style(fill(c.accent, 14.0))
+                .into()
+        }
+    };
+    // Every sensor that comes into view rebuilds the window, so settled ones go.
+    if app.pictures.contains_key(&pic) || app.failed.contains(&pic) {
+        return face;
+    }
+    sensor(face).key(jid.to_string()).on_show(move |_| Msg::Need { pic: pic.clone(), fetch: true }).into()
+}
+
+fn local(time: i64, format: &str) -> String {
+    let time = jiff::Timestamp::from_second(time).unwrap_or_default();
+    time.to_zoned_datetime(TimeZone::system()).strftime(format).to_string()
+}
+
+fn day(time: i64) -> String {
+    const DAY: &str = "%d %B %Y";
+    let now = jiff::Timestamp::now().as_second();
+    let day = local(time, DAY);
+    if day == local(now, DAY) {
+        "Today".into()
+    } else if day == local(now - 86_400, DAY) {
+        "Yesterday".into()
+    } else {
+        day
+    }
+}
+
+/// The short date for a list: a time today, a weekday this week, then a date.
+fn when(time: i64) -> String {
+    match day(time).as_str() {
+        "Today" => local(time, "%H:%M"),
+        "Yesterday" => "Yesterday".into(),
+        _ if jiff::Timestamp::now().as_second() - time < 6 * 86_400 => local(time, "%A"),
+        _ => local(time, "%d/%m/%y"),
+    }
+}
+
+fn visible<'a>(chats: &'a [Chat], lists: &[List], search: &str, filter: &Filter, archived: bool) -> Vec<&'a Chat> {
+    let search = search.trim().to_lowercase();
+    chats
+        .iter()
+        .filter(|chat| {
+            // Searching looks everywhere, archived chats too.
+            !chat.community
+                && (chat.archived == archived || !search.is_empty())
+                && (chat.time > 0 || chat.archived || !search.is_empty())
+                && chat.name.to_lowercase().contains(&search)
+                && match filter {
+                    Filter::All => true,
+                    Filter::Unread => chat.unread > 0 || chat.marked,
+                    Filter::Favorites => chat.favorite,
+                    Filter::Groups => chat.group,
+                    Filter::List(id) => lists.iter().any(|list| list.id == *id && list.chats.contains(&chat.jid)),
+                }
+        })
+        .collect()
+}
+
+/// One line that ends with the last word that fits. Cutting it with `clip` instead would
+/// make the CPU renderer clear a mask as large as the window, for every row, in every frame.
+fn one_line<'a>(words: impl text::IntoFragment<'a>, size: f32) -> iced::widget::Text<'a> {
+    text(words).size(size).width(Fill).height(size * 1.3 - 3.0).wrapping(text::Wrapping::WordOrGlyph)
+}
+
+fn list_row<'a>(face: Element<'a, Msg>, name: &'a str, last: String, side: Element<'a, Msg>, on: bool, c: Colors, msg: Msg) -> Element<'a, Msg> {
+    button(row![
+        face,
+        column![
+            one_line(name, 17.0),
+            one_line(last, 14.0).color(c.text.scale_alpha(0.75)),
+        ].spacing(8).width(Fill),
+        side,
+    ].spacing(14).align_y(Center))
+    .padding(12)
+    .width(Fill)
+    .style(row_style(on, c))
+    .on_press(msg)
+    .into()
+}
+
+fn chat_row<'a>(app: &App, chat: &'a Chat, c: Colors) -> Element<'a, Msg> {
+    let fresh = chat.unread > 0;
+    let mut marks = row![].spacing(6).align_y(Center);
+    if chat.pinned {
+        marks = marks.push(icon::icon(icon::PIN, 13.0));
+    }
+    if chat.muted {
+        marks = marks.push(icon::icon(icon::SILENT, 13.0));
+    }
+    if !fresh && chat.marked {
+        marks = marks.push(container(space().width(12).height(12)).style(fill(c.accent, 6.0)));
+    }
+    if fresh {
+        let count = if chat.unread > 999 { "999+".into() } else { chat.unread.to_string() };
+        marks = marks.push(container(text(count).size(12).color(theme::ink(c.accent))).padding([2, 8]).style(fill(c.accent, 7.0)));
+    }
+    let time = if chat.time > 0 { when(chat.time) } else { String::new() };
+    let side = column![text(time).size(12).color(if fresh { c.accent } else { c.text.scale_alpha(0.75) }), marks].spacing(7).align_x(Right);
+    let last = if chat.mine { format!("You: {}", chat.last) } else { chat.last.clone() };
+    let on = app.open.as_ref().is_some_and(|open| open.jid == chat.jid);
+    // In its community's list, this group is known by what it does.
+    let (face, name) = if chat.announce && app.tab == Tab::Communities {
+        (container(icon::icon(icon::MEGAPHONE, 20.0).color(c.accent)).center(52).style(fill(c.accent.scale_alpha(0.18), 14.0)).into(), "Announcements")
+    } else {
+        (avatar(app, &chat.jid, &chat.name, 52, c), chat.name.as_str())
+    };
+    let row = list_row(face, name, last, side.into(), on, c, Msg::Open(chat.clone()));
+    // Someone found by searching my contacts has no chat to change yet.
+    if chat.time == 0 && !chat.archived {
+        return row;
+    }
+    mouse_area(row).on_right_press(Msg::Menu(menu::Msg::Open(chat.clone()))).into()
+}
+
+fn poster_row<'a>(app: &App, p: &'a Poster, c: Colors) -> Element<'a, Msg> {
+    let on = app.poster.as_ref().is_some_and(|open| open.jid == p.jid);
+    let posted = format!("{} at {}", day(p.time), local(p.time, "%H:%M"));
+    // The ring says there is something new; without it the space stays, so names line up.
+    let ring = if p.unseen > 0 { c.accent } else { Color::TRANSPARENT };
+    let face = container(avatar(app, &p.jid, &p.name, 46, c)).padding(3).style(move |_| container::Style {
+        border: Border { color: ring, width: 2.0, radius: 16.0.into() },
+        ..Default::default()
+    });
+    list_row(face.into(), &p.name, posted, text(p.count).size(12).into(), on, c, Msg::Poster(p.clone()))
+}
+
+fn note<'a>(words: &'a str) -> Element<'a, Msg> {
+    container(text(words)).padding(16).into()
+}
+
+fn side(app: &App, c: Colors) -> Element<'_, Msg> {
+    let title = match app.tab {
+        Tab::Chats if app.archive => "Archived",
+        Tab::Chats => "Chats",
+        Tab::Status => "Status",
+        Tab::Communities => "Communities",
+    };
+    let mut head = row![].spacing(10).align_y(Center);
+    if app.archive {
+        head = head.push(icon_button(icon::BACK, "Back to chats", false, c, Position::Right, Msg::Archive(false)));
+    }
+    let mut list = column![head.push(text(title).size(24))].spacing(12);
+    if app.tab == Tab::Status {
+        list = column![row![
+            container(text("Status").size(24)).width(Fill),
+            icon_button(icon::PLUS, "Add a status", app.poster.is_none(), c, Position::Bottom, Msg::Compose),
+        ].align_y(Center)].spacing(12);
+    }
+    if app.tab == Tab::Communities {
+        list = column![row![
+            container(text("Communities").size(24)).width(Fill),
+            icon_button(icon::PLUS, "New community", app.naming.is_some(), c, Position::Bottom, Msg::Naming(Some(String::new()))),
+        ].align_y(Center)].spacing(12);
+    }
+    if !app.notice.is_empty() {
+        list = list.push(text(&app.notice).size(13));
+    }
+    list = match &app.link {
+        Link::Off(why) if !demo() => list.push(text(why).size(13)).push(labeled(icon::RETRY, "Reconnect", true, c, Msg::Connect)),
+        Link::Starting => list.push(text("Connecting...").size(13)),
+        Link::Offline => list.push(text("No connection. Trying again...").size(13)),
+        _ => list,
+    };
+    let rows = match app.tab {
+        Tab::Chats => {
+            list = list.push(text_input("Search or start a chat", &app.search).id("search").on_input(Msg::Search).padding(11).icon(text_input::Icon {
+                font: icon::FONT,
+                code_point: icon::SEARCH,
+                size: Some(14.into()),
+                spacing: 8.0,
+                side: text_input::Side::Left,
+            }));
+            if !app.archive {
+                let count = |groups: bool| app.chats.iter().filter(|chat| !chat.archived && !chat.community && (chat.unread > 0 || chat.marked) && (chat.group || !groups)).count();
+                let label = |name: &str, n: usize| if n > 0 { format!("{name} {n}") } else { name.to_string() };
+                let choice = |name: String, filter: Filter| pill(name, app.filter == filter, c, Msg::Filter(filter));
+                let mut pills = vec![
+                    choice("All".into(), Filter::All),
+                    choice(label("Unread", count(false)), Filter::Unread),
+                    choice("Favorites".into(), Filter::Favorites),
+                    choice(label("Groups", count(true)), Filter::Groups),
+                ];
+                pills.extend(app.lists.iter().map(|list| choice(list.name.clone(), Filter::List(list.id.clone()))));
+                list = list.push(row(pills).spacing(6).wrap());
+            }
+            chat_rows(app, c)
+        }
+        Tab::Status if app.posters.is_empty() => note("Status updates from the last 24 hours appear here."),
+        Tab::Status => {
+            let (mine, others): (Vec<_>, Vec<_>) = app.posters.iter().partition(|p| p.jid == store::STATUS);
+            let mut rows = column(mine.into_iter().map(|p| poster_row(app, p, c)));
+            if !others.is_empty() {
+                rows = rows.push(container(text("Recent").size(13).color(c.accent)).padding([10, 12]));
+            }
+            rows.extend(others.into_iter().map(|p| poster_row(app, p, c))).into()
+        }
+        Tab::Communities => communities(app, c),
+    };
+    container(list.push(smooth(scrollable(rows).spacing(4).height(Fill)))).padding(14).height(Fill).style(fill(c.panel, 0.0)).into()
+}
+
+fn communities(app: &App, c: Colors) -> Element<'_, Msg> {
+    let mut rows = column![].spacing(4);
+    rows = rows.push(match &app.naming {
+        Some(name) => Element::from(row![
+            text_input("Community name", name).on_input(|n| Msg::Naming(Some(n))).on_submit(Msg::Create).padding(11),
+            labeled(icon::PLUS, "Create", true, c, Msg::Create),
+            labeled(icon::CLOSE, "Cancel", false, c, Msg::Naming(None)),
+        ].spacing(8).padding(12).align_y(Center)),
+        None => button(row![
+            container(icon::icon(icon::COMMUNITY, 22.0).color(theme::ink(c.accent))).center(48).style(fill(c.accent, 14.0)),
+            text("New community").size(16),
+        ].spacing(14).align_y(Center)).padding(12).width(Fill).style(row_style(false, c)).on_press(Msg::Naming(Some(String::new()))).into(),
+    });
+    for (i, community) in app.chats.iter().filter(|chat| chat.community).enumerate() {
+        if i > 0 {
+            rows = rows.push(container(space().width(Fill).height(1)).style(fill(c.text.scale_alpha(0.15), 0.0)));
+        }
+        rows = rows.push(row![
+            avatar(app, &community.jid, &community.name, 48, c),
+            one_line(&community.name, 17.0).font(Font { weight: iced::font::Weight::Semibold, ..Font::with_name("Segoe UI") }),
+        ].spacing(14).padding(12).align_y(Center));
+        let (first, others): (Vec<_>, Vec<_>) = app.chats.iter().filter(|chat| chat.parent.as_ref() == Some(&community.jid)).partition(|chat| chat.announce);
+        let all = app.expanded.contains(&community.jid);
+        let shown = if all { others.len() } else { 1 };
+        rows = rows.extend(first.into_iter().chain(others.iter().take(shown).copied()).map(|chat| chat_row(app, chat, c)));
+        if others.len() > 1 {
+            let label = if all { "Show less" } else { "View all" };
+            rows = rows.push(button(text(label).size(15).color(c.accent)).padding(iced::Padding::from(12).left(78)).width(Fill).style(row_style(false, c)).on_press(Msg::Expand(community.jid.clone())));
+        }
+    }
+    rows.into()
+}
+
+/// A picture that an early version did not keep; my phone may still have it.
+fn lost(m: &Message) -> bool {
+    m.kind == Kind::Text && (m.text.starts_with("📷 Photo") || m.text.starts_with("🎬 Video") || m.text == "Sticker (open on your phone)")
+}
+
+fn chat_rows(app: &App, c: Colors) -> Element<'_, Msg> {
+    let searching = !app.search.trim().is_empty();
+    let shown = visible(&app.chats, &app.lists, &app.search, &app.filter, app.archive);
+    let mut rows = column![];
+    let mut archived = app.chats.iter().filter(|chat| chat.archived && !chat.community).peekable();
+    if archived.peek().is_some() && !app.archive && !searching && app.filter == Filter::All {
+        let unread = archived.filter(|chat| chat.unread > 0 || chat.marked).count();
+        let unread = (unread > 0).then(|| text(unread).size(13));
+        rows = rows.push(
+            button(row![container(icon::icon(icon::ARCHIVE, 19.0)).center_x(52), text("Archived").size(16).width(Fill), unread].spacing(14).align_y(Center))
+                .padding(12)
+                .width(Fill)
+                .style(row_style(false, c))
+                .on_press(Msg::Archive(true)),
+        );
+    }
+    let new: Vec<_> = app.contacts.iter().filter(|person| !shown.iter().any(|chat| chat.jid == person.jid)).collect();
+    if shown.is_empty() && new.is_empty() {
+        let none = app.chats.is_empty() && !searching;
+        return rows.push(note(if none { "Your chats will appear here. The first time can take a few minutes." } else { "No chats match." })).into();
+    }
+    rows = rows.extend(shown.into_iter().map(|chat| chat_row(app, chat, c)));
+    if !new.is_empty() {
+        rows = rows.push(container(text("Contacts").size(13).color(c.accent)).padding([10, 12]));
+        rows = rows.extend(new.into_iter().map(|person| chat_row(app, person, c)));
+    }
+    rows.into()
+}
+
+/// The page for writing a status.
+fn composer(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
+    let status = &app.composer;
+    let back = rgb(BACKGROUNDS[status.color]);
+    let mut page = column![].spacing(16).max_width(460);
+    if narrow {
+        page = page.push(icon_button(icon::BACK, "Back", false, c, Position::Bottom, Msg::Back));
+    }
+    page = page.push(text("Share a status").size(24)).push(text("It disappears after 24 hours.").size(14));
+    let hint = if let Some(preview) = &status.preview {
+        page = page.push(container(image(preview.clone())).center_x(Fill));
+        "Add a caption"
+    } else {
+        let words = if status.text.trim().is_empty() { "Your words appear here" } else { status.text.trim() };
+        page = page.push(container(text(words).size(22).color(Color::WHITE).center()).center_x(Fill).center_y(190).padding(20).clip(true).style(fill(back, 14.0)));
+        page = page.push(row(BACKGROUNDS.iter().enumerate().map(|(i, color)| {
+            let color = rgb(*color);
+            let edge = if i == status.color { c.text } else { Color::TRANSPARENT };
+            button(space().width(26).height(26))
+                .padding(0)
+                .style(move |_, _| button::Style {
+                    background: Some(color.into()),
+                    border: Border { color: edge, width: 2.0, radius: 8.0.into() },
+                    ..Default::default()
+                })
+                .on_press(Msg::StatusColor(i))
+                .into()
+        })).spacing(8));
+        "Type a status"
+    };
+    page = page.push(text_input(hint, &status.text).on_input(Msg::StatusText).padding(11));
+    let mut actions = row![].spacing(8);
+    actions = actions.push(if status.photo.is_some() {
+        labeled(icon::DELETE, "Remove photo", false, c, Msg::DropPhoto)
+    } else {
+        labeled(icon::PHOTO, "Add a photo", false, c, Msg::PickPhoto)
+    });
+    let ready = matches!(status.audience, Some(Ok(_))) && (!status.text.trim().is_empty() || status.photo.is_some());
+    if status.posting {
+        actions = actions.push(text("Posting...").size(13));
+    } else if ready {
+        actions = actions.push(labeled(icon::SEND, "Post status", true, c, Msg::Post));
+    }
+    page = page.push(actions.align_y(Center));
+    page = page.push(text(match &status.audience {
+        Some(Ok(who)) => who,
+        Some(Err(why)) => why,
+        None if matches!(app.link, Link::Online) => "Checking who can see your status...",
+        None => "Connect first to post a status.",
+    }).size(13));
+    page = page.push(text(&status.notice).size(13));
+    scrollable(container(page).center_x(Fill).padding(24)).height(Fill).width(Fill).into()
+}
+
+/// One person's status updates.
+fn status(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
+    let Some(poster) = &app.poster else {
+        return composer(app, c, narrow);
+    };
+    let mut header = row![].spacing(12).align_y(Center);
+    if narrow {
+        header = header.push(icon_button(icon::BACK, "Back", false, c, Position::Bottom, Msg::Back));
+    }
+    header = header.push(avatar(app, &poster.jid, &poster.name, 40, c)).push(text(&poster.name).size(17));
+    let updates = column(app.messages.iter().map(|m| bubble(app, store::STATUS, m, false, c))).spacing(10).padding([16, 24]);
+    column![
+        container(header).padding(10).width(Fill).style(fill(c.panel, 0.0)),
+        smooth(scrollable(updates).id("messages").anchor_bottom().height(Fill)),
+    ]
+    .width(Fill)
+    .into()
+}
+
+fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
+    let Some(chat) = &app.open else {
+        return container(text("Pick a chat to start.")).center(Fill).into();
+    };
+    let mut header = row![].spacing(12).align_y(Center);
+    if narrow {
+        header = header.push(icon_button(icon::BACK, "Back", false, c, Position::Bottom, Msg::Back));
+    }
+    header = header.push(avatar(app, &chat.jid, &chat.name, 40, c)).push(one_line(&chat.name, 17.0));
+    if chat.time > 0 {
+        let pin = if chat.pinned { "Unpin" } else { "Pin to top" };
+        let archive = if chat.archived { "Move out of archive" } else { "Archive" };
+        header = header
+            .push(icon_button(icon::PIN, pin, chat.pinned, c, Position::Bottom, Msg::SetPinned(chat.jid.clone(), !chat.pinned)))
+            .push(icon_button(icon::ARCHIVE, archive, chat.archived, c, Position::Bottom, Msg::SetArchived(chat.jid.clone(), !chat.archived)));
+    }
+
+    let mut lines = column![].spacing(6).padding([12, 24]);
+    if app.messages.len() as u32 == app.limit {
+        lines = lines.push(container(pill("Show older messages", false, c, Msg::Older)).center_x(Fill));
+    }
+    let mut before: Option<(&Message, String)> = None;
+    for m in &app.messages {
+        let today = day(m.time);
+        let new_day = before.as_ref().is_none_or(|(_, d)| *d != today);
+        if new_day {
+            let label = container(text(today.clone()).size(12)).padding([3, 10]).style(fill(c.panel, 8.0));
+            lines = lines.push(container(label).center_x(Fill));
+        }
+        let named = chat.group && !m.mine && (new_day || before.as_ref().is_none_or(|(b, _)| b.sender != m.sender || b.mine));
+        lines = lines.push(bubble(app, &chat.jid, m, named, c));
+        before = Some((m, today));
+    }
+    if app.messages.is_empty() {
+        lines = lines.push(container(text("No messages yet.").color(c.text.scale_alpha(0.75))).center_x(Fill).padding(24));
+    }
+    let mut body = column![container(header).padding(10).width(Fill).style(fill(c.panel, 0.0))].width(Fill);
+    if let Some(m) = &app.pinned {
+        body = body.push(actions::pinned(m, c));
+    }
+    body = body.push(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill)));
+    if let Some(m) = &app.replying {
+        body = body.push(actions::replying(m, c));
+    }
+    if !app.attached.is_empty() {
+        let files = app.attached.iter().enumerate().map(|(i, (file, preview))| {
+            let mut face = row![image(preview.clone()).height(72)].spacing(6).align_y(Center);
+            if media::is_video(file) {
+                face = face.push(icon::icon(icon::PLAY, 16.0));
+            }
+            face.push(icon_button(icon::CLOSE, "Remove", false, c, Position::Top, Msg::Detach(i))).into()
+        });
+        body = body.push(container(row(files).spacing(14).wrap()).padding([8, 14]).width(Fill).style(fill(c.panel, 0.0)));
+    }
+    if let Some(panel) = &app.panel {
+        body = body.push(stickers::view(app, panel, c));
+    }
+    body.push(
+        container(row![
+            icon_button(icon::STICKER, "Stickers and emoji", app.panel.is_some(), c, Position::Top, Msg::Panel(stickers::Msg::Toggle)),
+            icon_button(icon::PLUS, "Attach a photo or video", false, c, Position::Top, Msg::Attach),
+            text_input(if app.attached.is_empty() { "Message" } else { "Add a caption" }, &app.draft).id("draft").on_input(Msg::Draft).on_submit(Msg::Send).padding(10),
+            icon_button(icon::SEND, "Send", true, c, Position::Top, Msg::Send),
+        ].spacing(8).align_y(Center))
+        .padding(10)
+        .style(fill(c.panel, 0.0)),
+    )
+    .into()
+}
+
+/// A sticker, or an empty space of the same size while it loads.
+/// With `auto` it moves whenever it is in view, otherwise under the pointer.
+fn picture<'a>(app: &App, pic: Pic, size: Size, auto: bool) -> Element<'a, Msg> {
+    let face: Element<_> = match (app.moving.get(&pic), app.pictures.get(&pic)) {
+        (Some(reel), _) => moving(reel.clone(), size, app.focused),
+        (_, Some(found)) => image(found.clone()).width(size.width).height(size.height).content_fit(ContentFit::Contain).into(),
+        _ => container(icon::icon(icon::STICKER, 22.0)).center_x(size.width).center_y(size.height).into(),
+    };
+    if auto {
+        let shown = pic.clone();
+        return sensor(face).key(pic.clone()).on_show(move |_| Msg::Play(shown.clone())).on_hide(Msg::Rest(pic)).into();
+    }
+    let face = mouse_area(face).on_enter(Msg::Play(pic.clone())).on_exit(Msg::Rest(pic.clone()));
+    sensor(face).key(pic.clone()).on_show(move |_| Msg::Need { pic: pic.clone(), fetch: true }).into()
+}
+
+/// A GIF that plays in its bubble.
+fn gif<'a>(app: &App, pic: Pic) -> Element<'a, Msg> {
+    let shape = match app.pictures.get(&pic) {
+        Some(Handle::Rgba { width, height, .. }) => *height as f32 / *width as f32,
+        _ => 0.7,
+    };
+    picture(app, pic, Size::new(240.0, (240.0 * shape).min(320.0)), true)
+}
+
+/// A photo to open. It downloads by itself once it is in view; the button is for when that failed.
+fn photo<'a>(app: &App, pic: Pic, c: Colors) -> Element<'a, Msg> {
+    let face: Element<_> = match app.pictures.get(&pic) {
+        Some(found) => mouse_area(image(found.clone())).on_press(Msg::View(pic.clone())).interaction(iced::mouse::Interaction::Pointer).into(),
+        None if app.asked.contains(&pic) => container(text("Downloading...").size(13)).center_x(200).padding(24).into(),
+        None => labeled(icon::PHOTO, if app.failed.contains(&pic) { "Could not load. Try again" } else { "Show photo" }, false, c, Msg::Need { pic: pic.clone(), fetch: true }),
+    };
+    sensor(face).key(pic.clone()).on_show(move |_| Msg::Need { pic: pic.clone(), fetch: true }).into()
+}
+
+/// A button that downloads a video once, then opens it in the PC's player.
+fn video<'a>(app: &App, pic: Pic, c: Colors) -> Element<'a, Msg> {
+    if app.asked.contains(&pic) {
+        return container(text("Downloading...").size(13)).center_x(200).padding(24).into();
+    }
+    let label = if app.failed.contains(&pic) { "Could not open. Try again" } else { "Play video" };
+    labeled(icon::PLAY, label, false, c, Msg::Need { pic, fetch: true })
+}
+
+fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) -> Element<'a, Msg> {
+    let soft = c.text.scale_alpha(0.75);
+    let pic = Pic::Media { chat: chat.into(), id: m.id.clone() };
+    let is_gif = m.kind == Kind::Video && m.text.starts_with("GIF");
+    // Pictures fill their bubble up to a thin edge; words keep some room around them.
+    let framed = is_gif || (m.kind == Kind::Photo && app.pictures.contains_key(&pic));
+    let inset = if framed { iced::Padding::from([2, 8]) } else { iced::Padding::ZERO };
+    let mut body = column![].spacing(3);
+    if named {
+        body = body.push(container(text(&m.sender).size(13).color(c.accent)).padding(inset));
+    }
+    if let Some(quote) = &m.quote {
+        body = body.push(container(text(quote).size(13).color(soft)).padding([5, 9]).style(fill(c.text.scale_alpha(0.1), 6.0)));
+    }
+    let mark = match m.status {
+        _ if !m.mine => "",
+        store::FAILED => " · Not sent",
+        store::SENDING => " · Sending",
+        store::DELIVERED => " · Delivered",
+        store::READ => " · Read",
+        _ => " · Sent",
+    };
+    let caption = match m.kind {
+        Kind::Photo => m.text.strip_prefix("📷 Photo: "),
+        Kind::Video => m.text.strip_prefix(if is_gif { "GIF: " } else { "🎬 Video: " }),
+        _ => None,
+    };
+    let over = framed && caption.is_none();
+    let soft = if over { Color::WHITE } else { soft };
+    let mut foot = row![].spacing(5).align_y(Center);
+    if m.pinned {
+        foot = foot.push(icon::icon(icon::PIN, 10.0).color(soft));
+    }
+    if m.starred {
+        foot = foot.push(icon::icon(icon::STARRED, 10.0).color(soft));
+    }
+    let foot = foot.push(text(format!("{}{mark}", local(m.time, "%H:%M"))).size(11).color(soft));
+    let face: Element<_> = match m.kind {
+        Kind::Sticker => picture(app, pic, Size::new(150.0, 150.0), true),
+        Kind::Photo => photo(app, pic, c),
+        Kind::Video if is_gif => gif(app, Pic::Loop { chat: chat.into(), id: m.id.clone() }),
+        Kind::Video => video(app, Pic::Video { chat: chat.into(), id: m.id.clone() }, c),
+        Kind::Text if lost(m) => column![
+            text(m.text.trim_end_matches(store::AWAY)).size(15),
+            labeled(icon::RETRY, "Load from phone", false, c, Msg::Recover),
+        ].spacing(3).into(),
+        Kind::Text => text(&m.text).size(15).into(),
+    };
+    let mut whole = if over {
+        // The time lies on the picture.
+        let time = container(foot).padding([2, 7]).style(fill(Color::BLACK.scale_alpha(0.5), 8.0));
+        column![body.push(stack![face, container(time).padding(5).align_right(Fill).align_bottom(Fill)])]
+    } else {
+        body = body.push(face);
+        if let Some(caption) = caption {
+            body = body.push(container(text(caption).size(15)).padding(inset).max_width(320));
+        }
+        column![body, container(foot).padding(inset)]
+    }
+    .align_x(Right)
+    .spacing(2);
+    if m.mine && m.status == store::FAILED {
+        whole = whole.push(labeled(icon::RETRY, "Retry", false, c, Msg::Retry(m.id.clone())));
+    }
+    let edge = if framed { iced::Padding::new(3.0) } else { iced::Padding::from([7, 12]) };
+    let back = if m.mine { c.mine } else { c.theirs };
+    let mut bubble: Element<_> = container(whole).padding(edge).max_width(460).style(fill(back, 12.0)).into();
+    if chat != store::STATUS {
+        let open = |page| Msg::Actions(actions::Msg::Open(m.id.clone(), page));
+        let small = |code, page| button(icon::icon(code, 12.0)).padding(5).style(row_style(false, c)).on_press(open(page));
+        // Beside the bubble there is always room for the smiley, so nothing moves when it appears.
+        let slot = || space().width(36);
+        let smiley: Element<_> = if m.text == store::DELETED || (m.mine && m.status < store::SENT) {
+            slot().into()
+        } else {
+            container(button(icon::icon(icon::STICKER, 18.0)).padding(6).style(row_style(false, c)).on_press(open(actions::Page::React))).width(36).center_y(Fill).into()
+        };
+        let arrow = container(container(small(icon::DOWN, actions::Page::Main)).style(fill(back, 8.0))).padding(3);
+        let gap = space().width(Fill);
+        let (base, top) = if m.mine { (row![slot(), bubble], row![smiley, gap, arrow]) } else { (row![bubble, slot()], row![gap, arrow, smiley]) };
+        bubble = mouse_area(hover(base, top.height(Fill))).on_right_press(open(actions::Page::Main)).into();
+        if !m.reactions.is_empty() {
+            let mut kinds: Vec<&str> = Vec::new();
+            for r in &m.reactions {
+                if !kinds.contains(&r.emoji.as_str()) {
+                    kinds.push(&r.emoji);
+                }
+            }
+            let mut face = row(kinds.into_iter().take(4).map(|emoji| text(emoji).size(14).into())).spacing(3).align_y(Center);
+            if m.reactions.len() > 1 {
+                face = face.push(text(m.reactions.len()).size(12));
+            }
+            let chips = container(button(face).padding([2, 8]).style(row_style(false, c)).on_press(open(actions::Page::Info))).style(fill(c.panel, 10.0));
+            bubble = column![bubble, chips].spacing(2).align_x(if m.mine { Right } else { iced::Left }).into();
+        }
+    }
+    let line = container(bubble).width(Fill);
+    if m.mine { line.align_right(Fill) } else { line }.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_ignores_case_and_filters_apply() {
+        let chat = |name: &str, group, unread| Chat { jid: name.into(), name: name.into(), group, unread, time: 1, ..Default::default() };
+        let old = Chat { archived: true, ..chat("Old club", true, 2) };
+        let chats = [chat("Family", true, 3), chat("Andi", false, 0), chat("Sari", false, 1), old];
+        let names = |search, filter| visible(&chats, &[], search, &filter, false).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(" ANDI ", Filter::All), ["Andi"]);
+        assert_eq!(names("", Filter::Unread), ["Family", "Sari"]);
+        assert_eq!(names("", Filter::Groups), ["Family"]);
+        assert_eq!(names("club", Filter::All), ["Old club"]);
+        assert_eq!(visible(&chats, &[], "", &Filter::All, true).len(), 1);
+        assert!(names("nobody", Filter::All).is_empty());
+    }
+
+    /// Clicks through the real window in memory. With WALESS_SHOTS set to a folder it also saves what it saw.
+    #[test]
+    fn message_menu_and_panel_open_by_mouse() {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::{Event, Point, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        use_emoji("none".as_ref());
+        const ROOM: Size = Size::new(1400.0, 900.0);
+        let dir = std::env::temp_dir().join(format!("waless-mouse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        store::fill_demo(&store).unwrap();
+        let mut app = new(store, Settings::default());
+        app.linked = true;
+        app.link = Link::Online;
+        app.reload();
+        let chat = app.chats.iter().find(|c| c.name == "Andi").unwrap().clone();
+        let _ = update(&mut app, Msg::Open(chat));
+
+        let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(Font::with_name("Segoe UI"), 16.0.into(), None)).unwrap();
+        let mut cache = Some(Cache::new());
+        let mut shown = 0;
+        let mut act = |app: &mut App, at: Point, then: &[Event]| {
+            let mut events = vec![vec![Event::Mouse(mouse::Event::CursorMoved { position: at })]];
+            events.extend(then.iter().map(|event| vec![event.clone()]));
+            for events in events {
+                let mut messages = Vec::new();
+                let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
+                let _ = ui.update(&events, mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
+                cache = Some(ui.into_cache());
+                for message in messages.into_iter().filter(|m| !matches!(m, Msg::Need { .. } | Msg::Play(_) | Msg::Rest(_))) {
+                    let _ = update(app, message);
+                }
+            }
+            if let Some(folder) = std::env::var_os("WALESS_SHOTS") {
+                let c = app.settings.theme.colors();
+                let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
+                ui.draw(&mut renderer, &Theme::Dark, &iced::advanced::renderer::Style { text_color: c.text }, mouse::Cursor::Available(at));
+                cache = Some(ui.into_cache());
+                let pixels = renderer.screenshot(iced::Size::new(1400, 900), 1.0, c.background);
+                image_file(PathBuf::from(folder).join(format!("shot{shown}.png")), pixels);
+                shown += 1;
+            }
+        };
+        let click = |button| [Event::Mouse(mouse::Event::ButtonPressed(button)), Event::Mouse(mouse::Event::ButtonReleased(button))];
+        let (left, right) = (click(mouse::Button::Left), click(mouse::Button::Right));
+
+        // The last message is at the bottom left of the conversation.
+        let last = Point::new(660.0, 815.0);
+        act(&mut app, last, &[]);
+        act(&mut app, last, &right);
+        assert!(app.actions.is_some(), "right-click opens the menu");
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Info)));
+        act(&mut app, last, &[]);
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Forward)));
+        act(&mut app, last, &[]);
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Emoji)));
+        act(&mut app, last, &[]);
+        act(&mut app, Point::new(1390.0, 20.0), &left);
+        assert!(app.actions.is_none(), "a click beside it closes it");
+        let id = app.messages.last().unwrap().id.clone();
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Open(id, actions::Page::React)));
+        act(&mut app, last, &[]);
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Reply));
+        assert!(app.replying.is_some() && app.actions.is_none());
+        act(&mut app, last, &[]);
+        act(&mut app, Point::new(SMILEY.0, SMILEY.1), &left);
+        assert!(app.panel.is_some(), "the smiley opens the panel");
+        let _ = update(&mut app, Msg::Panel(stickers::Msg::Face(stickers::Face::Gif)));
+        act(&mut app, last, &[]);
+        let group = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
+        let _ = update(&mut app, Msg::Open(group));
+        let mut png = Vec::new();
+        let blend = ::image::RgbImage::from_fn(600, 1300, |x, y| ::image::Rgb([(x / 3) as u8, 120, (y / 6) as u8]));
+        blend.write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png).unwrap();
+        app.pictures.insert(Pic::Media { chat: "1@g.us".into(), id: "996".into() }, handle(media::decode_photo(&png).unwrap()));
+        act(&mut app, last, &[]);
+        app.viewer = Some(handle(media::decode(&png, LARGE).unwrap()));
+        app.viewing = Some("x".into());
+        act(&mut app, last, &[]);
+        act(&mut app, last, &left);
+        assert!(app.viewer.is_none(), "a click closes the photo");
+
+        // Keys go through the same window, with the message box focused, which would swallow them.
+        let key = |key: &str, modifiers| {
+            use iced::keyboard::{Location, key::{NativeCode, Physical}};
+            let (key, text) = if key == "Esc" { (keyboard::Key::Named(Named::Escape), None) } else { (keyboard::Key::Character(key.into()), Some(key.into())) };
+            let physical_key = Physical::Unidentified(NativeCode::Unidentified);
+            Event::Keyboard(keyboard::Event::KeyPressed { modified_key: key.clone(), key, physical_key, location: Location::Standard, modifiers, text, repeat: false })
+        };
+        use iced::keyboard::Modifiers;
+        let input = Point::new(900.0, 865.0);
+        let [press, release] = left.clone();
+        let none = Modifiers::empty();
+        act(&mut app, input, &[press, release, key("h", none), key("r", Modifiers::ALT)]);
+        assert_eq!((app.draft.as_str(), app.replying.is_some()), ("h", true), "Alt+R replies and types nothing");
+        act(&mut app, input, &[key("e", Modifiers::CTRL | Modifiers::ALT)]);
+        assert!(app.panel.is_some());
+        let picture = media::decode(&png, SMALL);
+        let _ = update(&mut app, Msg::Attached(vec![("a.png".into(), picture.clone()), ("b.mp4".into(), picture), ("c.pdf".into(), None)]));
+        assert_eq!((app.attached.len(), app.notice.is_empty()), (2, false));
+        act(&mut app, input, &[key("Esc", none)]);
+        assert!(app.panel.is_none() && app.attached.len() == 2, "Escape closes one thing at a time");
+        act(&mut app, input, &[]);
+        act(&mut app, input, &[key("Esc", none), key("Esc", none)]);
+        assert!(app.attached.is_empty() && app.replying.is_none() && app.open.is_some());
+        act(&mut app, input, &[key("Esc", none)]);
+        assert!(app.open.is_none(), "the last one closes the chat");
+        let _ = update(&mut app, Msg::Archive(true));
+        act(&mut app, input, &[key("Esc", none)]);
+        assert!(!app.archive, "Escape leaves the archive");
+        act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
+        assert_eq!(app.open.as_ref().map(|c| c.name.as_str()), Some("Andi"));
+        act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
+        assert_eq!((app.open.as_ref().unwrap().name.as_str(), app.draft.as_str()), ("Family group", "h"), "unsent words are kept");
+        act(&mut app, input, &[key(",", Modifiers::CTRL | Modifiers::ALT)]);
+        assert!(app.page.is_some());
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -9999.0 } });
+        act(&mut app, input, &[wheel]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const SMILEY: (f32, f32) = (642.0, 865.0);
+
+    fn image_file(path: PathBuf, pixels: Vec<u8>) {
+        ::image::RgbaImage::from_raw(1400, 900, pixels).unwrap().save(path).unwrap();
+    }
+}

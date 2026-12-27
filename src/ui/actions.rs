@@ -1,0 +1,326 @@
+//! What a message offers: quick reactions, and the list behind its arrow or a right-click.
+
+use std::path::PathBuf;
+
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::{Center, Element, Fill, Point, Size, Task};
+
+use super::icon::{self, icon, labeled};
+use super::menu::{PRESSED, WIDTH, card, entry, line, over};
+use super::smooth::smooth;
+use super::{App, avatar, day, local, one_line, row_style, stickers};
+use crate::media::{self, Cached, Pic};
+use crate::store::{self, Chat, Kind, Message};
+use crate::theme::Colors;
+use crate::tray;
+use crate::wa::{Act, Order};
+
+const QUICK: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// WhatsApp refuses "delete for everyone" after two and a half days.
+const REVOCABLE: i64 = 60 * 3600;
+
+pub struct Menu {
+    chat: String,
+    m: Message,
+    at: Point,
+    page: Page,
+    search: String,
+    /// Its photo, sticker or video, when it is on this PC.
+    file: Option<PathBuf>,
+    /// Who got it and who read it: (name, delivered, read).
+    receipts: Vec<(String, Option<i64>, Option<i64>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Page {
+    Main,
+    /// Only the quick reactions.
+    React,
+    Emoji,
+    Info,
+    Pin,
+    Forward,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Open(String, Page),
+    Close,
+    Page(Page),
+    Search(String),
+    Reply,
+    Copy,
+    Do(Act),
+    Unpin(String),
+    To(Chat),
+    Save(PathBuf),
+    CopyPhoto(PathBuf),
+    /// How saving or copying went, when there is something to say.
+    Told(Option<&'static str>),
+}
+
+/// Dialogs and large pictures block, so they get a thread of their own.
+fn aside(work: impl FnOnce() -> Option<&'static str> + Send + 'static) -> Task<super::Msg> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || tx.send(work()));
+    Task::perform(rx, |why| super::Msg::Actions(Msg::Told(why.ok().flatten())))
+}
+
+/// Save and copy, over a photo that fills the window.
+pub fn viewing<'a>(file: PathBuf, c: Colors) -> Element<'a, super::Msg> {
+    let bar = row![
+        labeled(icon::SAVE, "Save", false, c, Msg::Save(file.clone())),
+        labeled(icon::COPY, "Copy", false, c, Msg::CopyPhoto(file)),
+    ].spacing(8);
+    Element::from(container(iced::widget::opaque(bar)).padding(16).align_right(Fill)).map(super::Msg::Actions)
+}
+
+/// A message whose content stayed on the phone, so it cannot be passed on from here.
+fn away(m: &Message) -> bool {
+    let kinds = ["📄 Document: ", "📷 View-once photo: ", "🎬 View-once video: ", "📷 Photo: ", "🎬 Video: "];
+    m.kind == Kind::Text && (m.text.ends_with(store::AWAY) || kinds.iter().any(|kind| m.text.starts_with(kind)))
+}
+
+/// The words of a message, without the label Waless puts before a caption.
+fn words(m: &Message) -> &str {
+    match m.kind {
+        Kind::Text => &m.text,
+        Kind::Photo => m.text.strip_prefix("📷 Photo: ").unwrap_or(""),
+        Kind::Video => m.text.strip_prefix("🎬 Video: ").or(m.text.strip_prefix("GIF: ")).unwrap_or(""),
+        Kind::Sticker => "",
+    }
+}
+
+pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
+    match msg {
+        Msg::Open(id, page) => {
+            if let (Some(chat), Some(m)) = (&app.open, app.messages.iter().find(|m| m.id == id)) {
+                let receipts = app.store.receipts(&chat.jid, &id).unwrap_or_default();
+                let (chat_id, id) = (chat.jid.clone(), id.clone());
+                let pic = match m.kind {
+                    Kind::Text => None,
+                    Kind::Video => Some(Pic::Video { chat: chat_id, id }),
+                    _ => Some(Pic::Media { chat: chat_id, id }),
+                };
+                let file = pic.filter(|pic| matches!(pic.cached(), Cached::Yes)).map(|pic| pic.path());
+                app.actions = Some(Menu { file, chat: chat.jid.clone(), m: m.clone(), at: PRESSED.get(), page, search: String::new(), receipts });
+            }
+        }
+        Msg::Close => app.actions = None,
+        Msg::Page(page) => {
+            if let Some(menu) = &mut app.actions {
+                menu.page = page;
+            }
+            if page == Page::Forward {
+                return iced::widget::operation::focus("forward");
+            }
+        }
+        Msg::Search(search) => {
+            if let Some(menu) = &mut app.actions {
+                menu.search = search;
+            }
+        }
+        Msg::Reply => {
+            app.replying = app.actions.take().map(|menu| menu.m);
+            return iced::widget::operation::focus("draft");
+        }
+        Msg::Copy => {
+            if let Some(menu) = app.actions.take() {
+                return iced::clipboard::write(words(&menu.m).to_string());
+            }
+        }
+        Msg::Do(act) => {
+            if let Some(menu) = app.actions.take() {
+                app.ask(Order::Message { chat: menu.chat, id: menu.m.id, act });
+            }
+        }
+        Msg::Unpin(id) => {
+            if let Some(chat) = app.open.as_ref().map(|chat| chat.jid.clone()) {
+                app.ask(Order::Message { chat, id, act: Act::Pin(None) });
+            }
+        }
+        Msg::Save(file) => {
+            app.actions = None;
+            return aside(move || {
+                let bytes = std::fs::read(&file).ok();
+                let ending = if file.extension().is_some_and(|e| e == "mp4") { "mp4" } else { media::ending(bytes.as_deref().unwrap_or_default()) };
+                let name = local(jiff::Timestamp::now().as_second(), "Waless %Y-%m-%d %H.%M.%S");
+                let place = tray::pick_place(&format!("{name}.{ending}"), ending)?;
+                let saved = bytes.is_some_and(|bytes| std::fs::write(place, bytes).is_ok());
+                (!saved).then_some("Could not save the file there.")
+            });
+        }
+        Msg::CopyPhoto(file) => {
+            app.actions = None;
+            return aside(move || {
+                let copied = std::fs::read(file).ok().and_then(|bytes| media::decode(&bytes, 12_000)).is_some_and(|p| tray::copy_picture(&p));
+                (!copied).then_some("Could not copy the photo.")
+            });
+        }
+        Msg::Told(why) => {
+            if let Some(why) = why {
+                app.notice = why.into();
+            }
+        }
+        Msg::To(to) => {
+            if let Some(menu) = app.actions.take()
+                && app.ask(Order::Forward { chat: menu.chat, id: menu.m.id, to: to.jid.clone() })
+            {
+                return Task::done(super::Msg::Open(to));
+            }
+        }
+    }
+    Task::none()
+}
+
+pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Element<'a, super::Msg> {
+    let m = &menu.m;
+    let own = m.reactions.iter().find(|r| r.sender.is_empty()).map_or("", |r| &r.emoji);
+    let react = |emoji: &'static str| {
+        let on = own == emoji;
+        button(container(text(emoji).size(22)).center(32)).padding(3).style(row_style(on, c)).on_press(Msg::Do(Act::React(if on { "" } else { emoji }.into())))
+    };
+    let sent = !m.mine || m.status >= store::SENT;
+    let live = sent && m.text != store::DELETED;
+    let page = |page| Msg::Page(page);
+    let back = || entry(icon::BACK, "Back", false, c, Msg::Page(Page::Main));
+
+    // The height only has to be close enough to keep the menu inside the window.
+    let (body, height): (Element<Msg>, f32) = match menu.page {
+        Page::React => (column![].into(), 0.0),
+        Page::Main => {
+            let mut rows = Vec::new();
+            if live {
+                rows.push(entry(icon::INFO, "Message info", true, c, page(Page::Info)));
+                rows.push(entry(icon::REPLY, "Reply", false, c, Msg::Reply));
+            }
+            if let Some(file) = &menu.file {
+                let name = match m.kind { Kind::Photo => "Save photo", Kind::Sticker => "Save sticker", _ => "Save video" };
+                rows.push(entry(icon::SAVE, name, false, c, Msg::Save(file.clone())));
+                if m.kind == Kind::Photo {
+                    rows.push(entry(icon::PHOTO, "Copy photo", false, c, Msg::CopyPhoto(file.clone())));
+                }
+            }
+            if !words(m).is_empty() {
+                rows.push(entry(icon::COPY, if m.kind == Kind::Text { "Copy" } else { "Copy text" }, false, c, Msg::Copy));
+            }
+            if live {
+                rows.push(entry(icon::STICKER, "React", true, c, page(Page::Emoji)));
+                if !away(m) {
+                    rows.push(entry(icon::FORWARD, "Forward", true, c, page(Page::Forward)));
+                }
+                rows.push(if m.pinned { entry(icon::UNPIN, "Unpin", false, c, Msg::Do(Act::Pin(None))) } else { entry(icon::PIN, "Pin", true, c, page(Page::Pin)) });
+                rows.push(entry(icon::STAR, if m.starred { "Unstar" } else { "Star" }, false, c, Msg::Do(Act::Star(!m.starred))));
+                rows.push(line(c));
+            }
+            rows.push(entry(icon::DELETE, "Delete", true, c, page(Page::Delete)));
+            let height = rows.len() as f32 * 38.0 + 16.0;
+            (card(rows, WIDTH, c), height)
+        }
+        Page::Emoji => {
+            let all = stickers::EMOJI.split(' ').map(|emoji| react(emoji).into());
+            let grid = smooth(scrollable(container(row(all).wrap()).width(Fill)).height(270));
+            (card(vec![back(), line(c), grid], 330.0, c), 330.0)
+        }
+        Page::Pin => {
+            let days = |name, days: i64| entry(icon::PIN, name, false, c, Msg::Do(Act::Pin(Some(days))));
+            (card(vec![back(), line(c), days("24 hours", 1), days("7 days", 7), days("30 days", 30)], WIDTH, c), 180.0)
+        }
+        Page::Delete => {
+            let act = |everyone| Msg::Do(Act::Delete { everyone, time: m.time });
+            let mut rows = vec![container(text("Delete this message?").size(14)).padding([8, 12]).into()];
+            if m.mine && live && jiff::Timestamp::now().as_second() - m.time < REVOCABLE {
+                rows.push(entry(icon::DELETE, "Delete for everyone", false, c, act(true)));
+            }
+            rows.push(entry(icon::DELETE, "Delete for me", false, c, act(false)));
+            rows.push(entry(icon::CLOSE, "Cancel", false, c, Msg::Close));
+            (card(rows, WIDTH, c), 170.0)
+        }
+        Page::Forward => {
+            let search = menu.search.trim().to_lowercase();
+            let people = app.chats.iter().filter(|chat| !chat.community && chat.name.to_lowercase().contains(&search)).take(30);
+            let list = column(people.map(|chat| {
+                let face = avatar(app, &chat.jid, &chat.name, 32, c);
+                button(row![face, one_line(&chat.name, 14.0)].spacing(10).align_y(Center)).padding([5, 12]).width(Fill).style(row_style(false, c)).on_press(super::Msg::Actions(Msg::To(chat.clone()))).into()
+            }));
+            let top = column![back(), text_input("Forward to...", &menu.search).id("forward").on_input(Msg::Search).padding(9)].spacing(6);
+            let body = column![Element::from(top).map(super::Msg::Actions), smooth(scrollable(list).height(320))].spacing(6);
+            return over(card(vec![body.into()], 300.0, c), super::Msg::Actions(Msg::Close), menu.at, Size::new(300.0, 430.0), window);
+        }
+        Page::Info => {
+            let at = |time: i64| format!("{} {}", day(time), local(time, "%H:%M"));
+            let fact = |name: String, value: String| row![text(name).size(13).width(Fill), text(value).size(13)].spacing(12).padding([4, 12]).into();
+            let mut rows: Vec<Element<Msg>> = vec![fact(if m.mine { "Sent" } else { "Received" }.into(), at(m.time))];
+            for (name, delivered, read) in &menu.receipts {
+                rows.push(match (read, delivered) {
+                    (Some(time), _) => fact(format!("Read by {name}"), at(*time)),
+                    (_, Some(time)) => fact(format!("Delivered to {name}"), at(*time)),
+                    _ => continue,
+                });
+            }
+            if m.mine && menu.receipts.is_empty() {
+                let words = match m.status {
+                    store::READ => "Read. The time was not kept for this message.",
+                    store::DELIVERED => "Delivered. The time was not kept for this message.",
+                    _ => "Not delivered yet.",
+                };
+                rows.push(container(text(words).size(13)).padding([4, 12]).into());
+            }
+            rows.extend(m.reactions.iter().map(|r| fact(if r.sender.is_empty() { "You".into() } else { r.sender.clone() }, r.emoji.clone())));
+            let height = (rows.len() as f32 * 28.0).min(300.0) + 70.0;
+            let list = scrollable(column(rows)).height(iced::Shrink);
+            (card(vec![back(), line(c), container(list).max_height(300).into()], 330.0, c), height)
+        }
+    };
+    let quick = live && matches!(menu.page, Page::Main | Page::React);
+    let mut all = column![].spacing(6);
+    if quick {
+        let more = button(container(icon(icon::PLUS, 15.0)).center(32)).padding(3).style(row_style(false, c)).on_press(page(Page::Emoji));
+        all = all.push(card(vec![row(QUICK.map(|emoji| react(emoji).into())).push(more).into()], 282.0, c));
+    }
+    let height = height + if quick { 62.0 } else { 0.0 };
+    over(all.push(body).into(), Msg::Close, menu.at, Size::new(330.0, height), window).map(super::Msg::Actions)
+}
+
+impl Menu {
+    pub fn starred(&self) -> bool {
+        self.m.starred
+    }
+}
+
+/// The message I am answering, above the text field.
+pub fn replying<'a>(m: &'a Message, c: Colors) -> Element<'a, super::Msg> {
+    let who = if m.mine { "You" } else { &m.sender };
+    let words = m.text.trim_end_matches(store::AWAY).replace('\n', " ");
+    container(row![
+        icon(icon::REPLY, 16.0),
+        column![text(who).size(13).color(c.accent), one_line(words, 13.0)].width(Fill),
+        labeled(icon::CLOSE, "Cancel", false, c, super::Msg::Unreply),
+    ].spacing(12).align_y(Center))
+    .padding([8, 14])
+    .style(super::fill(c.panel, 0.0))
+    .into()
+}
+
+/// The pinned message, above the conversation.
+pub fn pinned<'a>(m: &'a (String, String), c: Colors) -> Element<'a, super::Msg> {
+    container(row![icon(icon::PIN, 14.0), container(one_line(m.1.replace('\n', " "), 13.0)).width(Fill), labeled(icon::UNPIN, "Unpin", false, c, super::Msg::Actions(Msg::Unpin(m.0.clone())))].spacing(12).align_y(Center))
+        .padding([6, 14])
+        .style(super::fill(c.panel, 0.0))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_words_and_forwards_only_what_is_here() {
+        let m = |kind, text: &str| Message { kind, text: text.into(), ..Default::default() };
+        assert_eq!(words(&m(Kind::Photo, "📷 Photo: Bali")), "Bali");
+        assert_eq!((words(&m(Kind::Photo, "📷 Photo")), words(&m(Kind::Text, "hi"))), ("", "hi"));
+        assert!(away(&m(Kind::Text, "🎤 Voice message (open on your phone)")) && away(&m(Kind::Text, "📄 Document: bill")));
+        assert!(!away(&m(Kind::Photo, "📷 Photo: Bali")) && !away(&m(Kind::Text, "hi")));
+    }
+}

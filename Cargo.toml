@@ -1,0 +1,39 @@
+[package]
+name = "waless"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+# tiny-skia only: drawing on the CPU keeps graphics-driver memory out of the process
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "advanced", "advanced-shaping", "thread-pool", "qr_code", "image-without-codecs"] }
+# already in the build through whatsapp-rust; WhatsApp names stickers with it
+base64 = "0.22"
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+jiff = "1"
+# must use the same SQLite (libsqlite3-sys 0.40) as whatsapp-rust
+rusqlite = "0.43"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# the WhatsApp library already brings it; used for profile photos
+ureq = "3"
+whatsapp-rust = "=0.9.0"
+# the video player that comes with Windows, which windows-sys cannot reach
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+# already in the build through iced; used for the tray icon and the file picker
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# already in the build through iced; lets a test click through the window without one
+iced_runtime = "0.14"
+
+[profile.release]
+lto = "off" # quicker builds; turn on for a public release
+strip = true
+
+# iced's CPU renderer with a few changes marked WALESS: it repainted whole backgrounds for
+# every small change, which made scrolling stutter
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
