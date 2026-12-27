@@ -23,11 +23,17 @@ pub struct Settings {
     pub giphy: String,
     /// The version whose news I have seen.
     pub seen: String,
+    /// Saved texts: the word after the slash, and what it becomes.
+    pub replies: Vec<(String, String)>,
+    /// Until when only favorites may notify me; 0 when focus mode is off.
+    pub focus: i64,
+    /// Names and messages show only under the pointer.
+    pub blur: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new(), seen: String::new() }
+        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new(), seen: String::new(), replies: Vec::new(), focus: 0, blur: false }
     }
 }
 
@@ -154,7 +160,27 @@ impl Settings {
 
     /// The stored theme that the current colors started from.
     fn original(&self) -> Option<Theme> {
-        presets().into_iter().chain(self.saved.iter().cloned()).find(|t| t.name == self.theme.name)
+        self.themes().find(|t| t.name == self.theme.name)
+    }
+
+    /// Every theme, by its name.
+    pub fn themes(&self) -> impl Iterator<Item = Theme> {
+        presets().into_iter().chain(self.saved.iter().cloned())
+    }
+
+    /// Saves a text for `/name`, replacing one of that name.
+    pub fn save_reply(&mut self, name: &str, words: &str) -> Result<(), &'static str> {
+        let name = name.trim().trim_start_matches('/').to_lowercase();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err("Use one word for the name, such as address.");
+        }
+        if words.trim().is_empty() {
+            return Err("Type the text it stands for.");
+        }
+        self.replies.retain(|(n, _)| *n != name);
+        self.replies.push((name, words.trim().into()));
+        self.replies.sort();
+        Ok(())
     }
 
     pub fn edited(&self) -> bool {
@@ -213,6 +239,15 @@ mod tests {
         assert_eq!(s.theme.colors[0], Hex(0x123456));
         s.delete_theme("Mine");
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn quick_replies_have_one_word_names() {
+        let mut s = Settings::default();
+        assert!(s.save_reply("my address", "x").is_err() && s.save_reply("/", "x").is_err() && s.save_reply("a", " ").is_err());
+        s.save_reply(" /Address", "Street 1").unwrap();
+        s.save_reply("address", "Street 2").unwrap();
+        assert_eq!(s.replies, [("address".to_string(), "Street 2".to_string())]);
     }
 
     #[test]

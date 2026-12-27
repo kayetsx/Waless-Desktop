@@ -18,6 +18,9 @@ pub struct Page {
     role: usize,
     hex: String,
     name: String,
+    /// A quick reply being written.
+    reply: (String, String),
+    reply_notice: &'static str,
     notice: String,
     /// Log out was pressed once and waits for a second press.
     confirm: bool,
@@ -42,13 +45,21 @@ pub enum Msg {
     /// Handled by the window.
     News,
     AddAccount,
+    Stats,
+    /// Handled by the window: the theme of this account, or nothing for the one above.
+    AccountTheme(Option<String>),
+    ReplyName(String),
+    ReplyWords(String),
+    SaveReply,
+    DeleteReply(String),
+    Blur(bool),
     /// Handled by the window, which owns the connection.
     LogOut,
 }
 
 impl Page {
     pub fn new(settings: &Settings) -> Self {
-        Self { role: 3, hex: settings.theme.colors[3].into(), name: String::new(), notice: String::new(), confirm: false }
+        Self { role: 3, hex: settings.theme.colors[3].into(), name: String::new(), reply: Default::default(), reply_notice: "", notice: String::new(), confirm: false }
     }
 
     pub fn update(&mut self, settings: &mut Settings, msg: Msg) {
@@ -97,7 +108,15 @@ impl Page {
                 self.confirm = false;
                 store = false;
             }
-            Msg::News | Msg::AddAccount => store = false,
+            Msg::News | Msg::AddAccount | Msg::Stats | Msg::AccountTheme(_) => store = false,
+            Msg::ReplyName(name) => (self.reply.0, store) = (name, false),
+            Msg::ReplyWords(words) => (self.reply.1, store) = (words, false),
+            Msg::SaveReply => match settings.save_reply(&self.reply.0, &self.reply.1) {
+                Ok(()) => (self.reply, self.reply_notice) = (Default::default(), ""),
+                Err(why) => (self.reply_notice, store) = (why, false),
+            },
+            Msg::DeleteReply(name) => settings.replies.retain(|(n, _)| *n != name),
+            Msg::Blur(on) => settings.blur = on,
             Msg::Notify(on) => settings.notify = on,
             Msg::Tray(on) => settings.tray = on,
             Msg::Size(step) => settings.size = settings.size.saturating_add_signed(step).clamp(80, 150),
@@ -111,7 +130,7 @@ impl Page {
         }
     }
 
-    pub fn view<'a>(&'a self, s: &'a Settings, account: &'a str, online: bool, c: Colors) -> Element<'a, Msg> {
+    pub fn view<'a>(&'a self, s: &'a Settings, account: &'a str, look: Option<&str>, online: bool, c: Colors) -> Element<'a, Msg> {
         let cards = presets().into_iter().map(|t| (t, false)).chain(s.saved.iter().map(|t| (t.clone(), true)));
         let themes = row(cards.map(|(t, own)| card(t, own, s, c))).spacing(10).wrap();
 
@@ -177,8 +196,23 @@ impl Page {
             checkbox(s.notify).label("Show a notification for new messages").on_toggle(Msg::Notify),
             checkbox(s.tray).label("Keep running beside the clock when I close the window").on_toggle(Msg::Tray),
             text("Muted and archived chats stay quiet.").size(13),
+            checkbox(s.blur).label("Blur names, photos and messages until I point at them").on_toggle(Msg::Blur),
         ]
         .spacing(12);
+
+        let mut replies = column![text("Type / and the name in a chat. The text goes to the message box, and you still press Send.").size(13)].spacing(10);
+        for (name, words) in &s.replies {
+            replies = replies.push(row![
+                text(format!("/{name}")).width(130).color(c.accent),
+                super::one_line(words.replace('\n', " "), 14.0),
+                icon_button(icon::DELETE, "Delete", false, c, Position::Left, Msg::DeleteReply(name.clone())),
+            ].spacing(10).align_y(Center));
+        }
+        let replies = replies.push(row![
+            text_input("address", &self.reply.0).on_input(Msg::ReplyName).style(super::field(c, 8.0)).padding(8).width(130),
+            text_input("The whole text", &self.reply.1).on_input(Msg::ReplyWords).on_submit(Msg::SaveReply).style(super::field(c, 8.0)).padding(8),
+            labeled(icon::SAVE, "Save", true, c, Msg::SaveReply),
+        ].spacing(10).align_y(Center)).push((!self.reply_notice.is_empty()).then(|| text(self.reply_notice).size(13)));
 
         let mut account = column![text(account)].spacing(12);
         if self.confirm {
@@ -189,6 +223,10 @@ impl Page {
             account = account.push(labeled(icon::LOG_OUT, "Log out", false, c, Msg::AskLogOut(true)));
         }
 
+        let choice = |name: String, theme: Option<String>| super::pill(name, look == theme.as_deref(), c, Msg::AccountTheme(theme));
+        account = account.push(text("Colors of this account, to tell it from the others:").size(13)).push(
+            row(std::iter::once(choice("Same as above".into(), None)).chain(s.themes().map(|t| choice(t.name.clone(), Some(t.name))))).spacing(6).wrap(),
+        );
         if !demo() {
             account = account.push(labeled(icon::PLUS, "Add another account", false, c, Msg::AddAccount));
         }
@@ -199,14 +237,15 @@ impl Page {
         }))
         .spacing(8);
 
-        let about = row![text(format!("Waless {}", super::news::VERSION)).width(Fill), labeled(icon::STAR, "What's new", false, c, Msg::News)].align_y(Center);
+        let about = row![text(format!("Waless {}", super::news::VERSION)).width(Fill), labeled(icon::CHART, "Chat statistics", false, c, Msg::Stats), labeled(icon::STAR, "What's new", false, c, Msg::News)].spacing(8).align_y(Center);
 
         let page = column![
             row![icon(icon::SETTINGS, 22.0), text("Settings").size(24)].spacing(10).align_y(Center),
             section(icon::THEME, "Theme", themes.into(), c),
             section(icon::COLORS, "Colors", colors.into(), c),
             section(icon::SIZE, "Interface size", size.into(), c),
-            section(icon::BELL, "Notifications", background.into(), c),
+            section(icon::BELL, "Notifications and privacy", background.into(), c),
+            section(icon::QUICK, "Quick replies", replies.into(), c),
             section(icon::KEYS, "Keyboard shortcuts", shortcuts.into(), c),
             section(icon::PERSON, "Account", account.into(), c),
             section(icon::INFO, "About", about.into(), c),

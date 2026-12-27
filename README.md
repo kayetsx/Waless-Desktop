@@ -20,7 +20,13 @@ A light, native Windows client for your own WhatsApp chats, written in Rust. No 
 - **Waiting:** see who still needs an answer from you, and who has not answered you
 - **Catch-up:** in a busy group, show only mentions, answers to you, links, files, polls and popular messages
 - **Accounts:** several WhatsApp accounts side by side, each with its own chats and connection
-- **Themes:** Light, Dark and Midnight, or your own colors
+- **Ticks:** a clock while a message waits, one tick when sent, two when delivered, two blue ones when read (in a group: by everyone)
+- **Reminders and notes:** be reminded of a message, and keep private notes on a chat
+- **Finder:** files, photos, videos and links of all chats, by name, person or date
+- **Focus and blur:** only Favorites notify you for an hour or two; one shortcut hides names and messages
+- **Small window:** one chat on top of your other programs
+- **Quick replies and statistics:** saved texts behind `/name`, and counts made only on your PC
+- **Themes:** Light, Dark, Midnight and Forest, or your own colors, also per account or chat
 - **Windows:** tray icon, notifications and keyboard shortcuts
 
 Calls and voice notes are not supported, and poll results open only on your phone.

@@ -256,7 +256,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
 
 pub fn view<'a>(app: &'a App, story: &'a Story) -> Element<'a, super::Msg> {
     // Photos look best on dark, whatever the theme.
-    let c = Colors { accent: app.settings.theme.colors().accent, ..presets()[1].colors() };
+    let c = Colors { accent: app.colors().accent, ..presets()[1].colors() };
     let item = story.item();
     let tool = |code, name, msg| icon_button(code, name, false, c, Position::Bottom, super::Msg::Story(msg));
 

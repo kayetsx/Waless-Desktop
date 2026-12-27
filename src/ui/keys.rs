@@ -29,6 +29,8 @@ pub enum Do {
     Reply,
     Forward,
     Star,
+    Blur,
+    Files,
 }
 
 const CTRL: Modifiers = Modifiers::CTRL;
@@ -38,7 +40,7 @@ const CTRL_SHIFT: Modifiers = CTRL.union(Modifiers::SHIFT);
 const ALL: Modifiers = CTRL_ALT.union(Modifiers::SHIFT);
 
 /// The same keys as WhatsApp. Settings shows this list.
-pub const KEYS: [(&str, Modifiers, &str, Do); 21] = [
+pub const KEYS: [(&str, Modifiers, &str, Do); 23] = [
     ("Close chat, menu or photo", Modifiers::empty(), "Esc", Do::Escape),
     ("Paste a photo or video", CTRL, "v", Do::Paste),
     ("Attach a photo or video", ALT, "a", Do::Attach),
@@ -56,6 +58,8 @@ pub const KEYS: [(&str, Modifiers, &str, Do); 21] = [
     ("Emoji panel", CTRL_ALT, "e", Do::Emoji),
     ("GIF panel", CTRL_ALT, "g", Do::Gif),
     ("Sticker panel", CTRL_ALT, "s", Do::Sticker),
+    ("Blur names and messages", CTRL_ALT, "b", Do::Blur),
+    ("Find files, photos and links", CTRL_ALT, "f", Do::Files),
     ("Settings", CTRL_ALT, ",", Do::Settings),
     ("Reply to the last message", ALT, "r", Do::Reply),
     ("Forward the last message", CTRL_ALT, "d", Do::Forward),
@@ -86,12 +90,16 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
         escape(app);
         return Task::none();
     }
+    if what == Do::Blur {
+        return super::update(app, Msg::Blur);
+    }
     // Something covers the window, or there is nothing to work on yet.
-    if !app.linked || app.news || app.story.is_some() || app.viewer.is_some() || app.menu.is_some() || (app.actions.is_some() && !matches!(what, Do::Reply | Do::Forward | Do::Star)) {
+    if !app.linked || app.news || app.stats.is_some() || app.focus_page || app.story.is_some() || app.viewer.is_some() || app.menu.is_some() || (app.actions.is_some() && !matches!(what, Do::Reply | Do::Forward | Do::Star)) {
         return Task::none();
     }
     match what {
         Do::Settings => return super::update(app, Msg::ShowSettings),
+        Do::Files => return super::update(app, Msg::Tab(Tab::Files)),
         Do::Search => {
             app.page = None;
             app.tab = Tab::Chats;
@@ -156,11 +164,12 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
 fn escape(app: &mut App) {
     if app.news {
         let _ = super::update(app, Msg::News(false));
+    } else if app.stats.take().is_some() || std::mem::take(&mut app.focus_page) {
     } else if app.adding.take().is_some() || app.viewer.take().is_some() || app.story.take().is_some() || app.actions.take().is_some() || app.menu.take().is_some() {
     } else if app.page.take().is_some() || app.panel.take().is_some() {
     } else if !app.attached.is_empty() {
         app.attached.clear();
-    } else if app.replying.take().is_some() || app.naming.take().is_some() {
+    } else if app.noting.take().is_some() || app.replying.take().is_some() || app.naming.take().is_some() {
     } else if app.tab == Tab::Status {
         (app.poster, app.composing) = (None, false);
     } else if app.open.is_some() {

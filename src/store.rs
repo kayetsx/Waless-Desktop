@@ -72,6 +72,77 @@ pub struct List {
     pub chats: HashSet<String>,
 }
 
+/// A message to come back to. `told` once it was announced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reminder {
+    pub chat: String,
+    pub id: String,
+    pub text: String,
+    pub due: i64,
+    pub told: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Find {
+    Files,
+    Photos,
+    Videos,
+    Links,
+}
+
+/// A photo, video, file or link in any chat.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub chat: String,
+    /// The name of the chat.
+    pub title: String,
+    pub id: String,
+    pub sender: String,
+    pub mine: bool,
+    pub text: String,
+    pub time: i64,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub sent: u32,
+    pub received: u32,
+    /// The time of the oldest message.
+    pub since: i64,
+    /// Direct chats with the most messages.
+    pub people: Vec<(String, u32)>,
+    pub hours: [u32; 24],
+    /// The emoji I use most.
+    pub emoji: Vec<(String, u32)>,
+}
+
+/// The emoji in a text, each with its skin tone and joined parts.
+fn emoji(text: &str) -> Vec<String> {
+    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let tone = |c: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c);
+    let base = |c: char| matches!(c, '\u{1F300}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' | '\u{2B50}' | '\u{2B55}' | '\u{231A}' | '\u{231B}' | '\u{23F0}'..='\u{23F3}') && !tone(c);
+    let mut found: Vec<String> = Vec::new();
+    let mut letters = text.chars().peekable();
+    while let Some(c) = letters.next() {
+        if !base(c) && !flag(c) {
+            continue;
+        }
+        let mut one = String::from(c);
+        if flag(c) {
+            one.extend(letters.next_if(|c| flag(*c)));
+        }
+        while let Some(c) = letters.next_if(|c| tone(*c) || matches!(c, '\u{FE0F}' | '\u{200D}')) {
+            one.push(c);
+            if c == '\u{200D}' {
+                one.extend(letters.next());
+            }
+        }
+        found.push(one);
+    }
+    found
+}
+
 /// A sticker I can send.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sticker {
@@ -246,7 +317,116 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 8 {
+            // `extras` is mine alone and never sent: a note about a chat, and its theme.
+            // The row without a chat holds the theme of the whole account.
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE reminders (
+                   chat TEXT NOT NULL, id TEXT NOT NULL, due INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (chat, id)) WITHOUT ROWID;
+                 ALTER TABLE chats ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE extras (chat TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', theme TEXT);
+                 PRAGMA user_version = 8;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self(db))
+    }
+
+    /// Reminds me of a message at a time, or not any more.
+    pub fn remind(&self, chat: &str, id: &str, due: Option<i64>) -> Result<()> {
+        match due {
+            Some(due) => self.0.execute("INSERT OR REPLACE INTO reminders (chat, id, due) VALUES (?1, ?2, ?3)", params![chat, id, due]),
+            None => self.0.execute("DELETE FROM reminders WHERE chat = ?1 AND id = ?2", [chat, id]),
+        }
+        .map(drop)
+    }
+
+    pub fn reminded(&self, chat: &str, id: &str) -> Result<()> {
+        self.0.execute("UPDATE reminders SET told = 1 WHERE chat = ?1 AND id = ?2", [chat, id]).map(drop)
+    }
+
+    /// The next one first. A message that is gone takes its reminder with it.
+    pub fn reminders(&self) -> Result<Vec<Reminder>> {
+        let mut query = self.0.prepare("SELECT r.chat, r.id, m.text, r.due, r.told FROM reminders r JOIN messages m ON m.chat = r.chat AND m.id = r.id ORDER BY r.due")?;
+        query.query_map([], |r| Ok(Reminder { chat: r.get(0)?, id: r.get(1)?, text: r.get(2)?, due: r.get(3)?, told: r.get(4)? }))?.collect()
+    }
+
+    /// My private note about a chat, and the name of its theme.
+    pub fn extras(&self, chat: &str) -> (String, Option<String>) {
+        self.0.query_row("SELECT note, theme FROM extras WHERE chat = ?1", [chat], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default()
+    }
+
+    pub fn set_note(&self, chat: &str, note: &str) -> Result<()> {
+        self.0.execute("INSERT INTO extras (chat, note) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET note = ?2", [chat, note]).map(drop)
+    }
+
+    pub fn set_theme(&self, chat: &str, theme: Option<&str>) -> Result<()> {
+        self.0.execute("INSERT INTO extras (chat, theme) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET theme = ?2", params![chat, theme]).map(drop)
+    }
+
+    /// Searches all chats, the newest first. Words can be in the text, the names, or the date as 27/12/2026.
+    pub fn find(&self, what: Find, words: &str, limit: u32) -> Result<Vec<Found>> {
+        let kinds = match what {
+            Find::Files => "(m.kind = 4 OR m.text LIKE '📄 %')",
+            Find::Photos => "m.kind = 1",
+            Find::Videos => "m.kind = 3",
+            Find::Links => "(m.text LIKE '%http://%' OR m.text LIKE '%https://%')",
+        };
+        let mut query = self.0.prepare(&format!(
+            "SELECT * FROM (
+               SELECT m.chat, coalesce((SELECT coalesce(CASE WHEN c.jid LIKE '%@g.us' THEN c.name END, {TITLE}, c.name)
+                 FROM chats c LEFT JOIN names n ON n.jid = c.jid WHERE c.jid = m.chat), '') AS title,
+                 m.id, m.sender, coalesce({NAME}, '') AS name, m.mine, m.text, m.time, m.kind, m.place
+               FROM messages m LEFT JOIN names n ON n.jid = m.sender WHERE m.chat != '{STATUS}' AND {kinds})
+             WHERE ?1 = '' OR instr(lower(text), ?1) OR instr(lower(title), ?1) OR instr(lower(name), ?1)
+               OR instr(strftime('%d/%m/%Y', time, 'unixepoch', 'localtime'), ?1)
+             ORDER BY time DESC, place DESC LIMIT ?2"
+        ))?;
+        query
+            .query_map(params![words.trim().to_lowercase(), limit], |r| {
+                let named = |name: String, jid: &str| if name.is_empty() { number(jid) } else { name };
+                let (chat, sender): (String, String) = (r.get(0)?, r.get(3)?);
+                Ok(Found { title: named(r.get(1)?, &chat), id: r.get(2)?, sender: named(r.get(4)?, &sender), mine: r.get(5)?, text: r.get(6)?, time: r.get(7)?, kind: kind(r.get(8)?), chat })
+            })?
+            .collect()
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let mut stats = self.0.query_row("SELECT coalesce(sum(mine), 0), coalesce(sum(NOT mine), 0), coalesce(min(time), unixepoch()) FROM messages WHERE chat != ?1", [STATUS], |r| {
+            Ok(Stats { sent: r.get(0)?, received: r.get(1)?, since: r.get(2)?, ..Default::default() })
+        })?;
+        let mut query = self.0.prepare(&format!(
+            "SELECT m.chat, {TITLE}, count(*) FROM messages m LEFT JOIN names n ON n.jid = m.chat
+             WHERE m.chat NOT LIKE '%@g.us' AND m.chat != ?1 AND coalesce(n.name, '') NOT LIKE '% (You)' GROUP BY m.chat ORDER BY count(*) DESC LIMIT 5"
+        ))?;
+        stats.people = query.query_map([STATUS], |r| Ok((r.get::<_, Option<String>>(1)?.unwrap_or(number(&r.get::<_, String>(0)?)), r.get(2)?)))?.collect::<Result<_>>()?;
+        let mut query = self.0.prepare("SELECT CAST(strftime('%H', time, 'unixepoch', 'localtime') AS INTEGER), count(*) FROM messages WHERE chat != ?1 GROUP BY 1")?;
+        for hour in query.query_map([STATUS], |r| Ok((r.get::<_, u32>(0)?, r.get(1)?)))? {
+            let (hour, count) = hour?;
+            stats.hours[hour as usize % 24] = count;
+        }
+        let mut count: HashMap<String, u32> = HashMap::new();
+        let mut query = self.0.prepare("SELECT text FROM messages WHERE mine AND kind = 0 AND chat != ?1")?;
+        for text in query.query_map([STATUS], |r| r.get::<_, String>(0))? {
+            // Labels such as the paper sheet of a document were not typed by me.
+            let text = text?;
+            if !["📄 ", "📷 ", "🎬 ", "🎤 ", "📊 ", "👤 ", "📍 "].iter().any(|label| text.starts_with(label)) {
+                emoji(&text).into_iter().for_each(|e| *count.entry(e).or_default() += 1);
+            }
+        }
+        stats.emoji = count.into_iter().collect();
+        stats.emoji.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        stats.emoji.truncate(8);
+        Ok(stats)
+    }
+
+    /// The messages around one of them, oldest first. It is the sixth, unless fewer came before it.
+    pub fn around(&self, chat: &str, id: &str) -> Result<Vec<Message>> {
+        let sql = "SELECT count(*) FROM messages m, messages x WHERE m.chat = ?1 AND x.chat = ?1 AND x.id = ?2 AND (m.time, m.place, m.id) > (x.time, x.place, x.id)";
+        let newer: u32 = self.0.query_row(sql, [chat, id], |r| r.get(0))?;
+        self.list(chat, None, 0, newer.min(44) + 6, false, newer.saturating_sub(44))
     }
 
     /// Runs `work` as one transaction: all of it is stored, or none.
@@ -455,7 +635,7 @@ impl Store {
     /// Removes a chat's messages up to a time, and with `starred` those too. With `delete` the chat leaves the list, unless newer ones are left.
     pub fn clear(&self, chat: &str, delete: bool, starred: bool, upto: i64) -> Result<()> {
         self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2 AND (?3 OR NOT starred)", params![chat, upto, starred])?;
-        for table in ["reactions", "receipts"] {
+        for table in ["reactions", "receipts", "reminders"] {
             self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id NOT IN (SELECT id FROM messages WHERE chat = ?1)"), [chat])?;
         }
         let left = "(SELECT count(*) FROM messages WHERE chat = ?1 AND NOT mine)";
@@ -523,6 +703,22 @@ impl Store {
                    WHERE EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND mine)
                    ON CONFLICT DO UPDATE SET delivered = coalesce(delivered, excluded.delivered), read = coalesce(read, excluded.read)";
         self.0.execute(sql, params![chat, id, jid, read, time]).map(drop)
+    }
+
+    /// Notes how many people are in a group, me too.
+    pub fn set_size(&self, chat: &str, size: usize) -> Result<()> {
+        self.0.execute("UPDATE chats SET size = ?2 WHERE jid = ?1", params![chat, size as i64]).map(drop)
+    }
+
+    /// A receipt came in. In a group a message counts as delivered or read once that is true for everyone else in it.
+    pub fn arrive(&self, chat: &str, id: &str, status: i64) -> Result<()> {
+        let mut status = status;
+        if chat.ends_with("@g.us") {
+            let others: i64 = self.0.query_row("SELECT size - 1 FROM chats WHERE jid = ?1", [chat], |r| r.get(0)).optional()?.unwrap_or(-1);
+            let (got, read): (i64, i64) = self.0.query_row("SELECT count(*), count(read) FROM receipts WHERE chat = ?1 AND id = ?2", [chat, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            status = if others < 1 || got < others { SENT } else if read < others { DELIVERED } else { READ };
+        }
+        self.raise_status(chat, id, status)
     }
 
     /// Who got and who read a message: (name, delivered, read).
@@ -741,30 +937,30 @@ impl Store {
 
     /// The newest `limit` messages, oldest first.
     pub fn messages(&self, chat: &str, limit: u32) -> Result<Vec<Message>> {
-        self.list(chat, None, 0, limit, false)
+        self.list(chat, None, 0, limit, false, 0)
     }
 
     /// Messages from others since a time that probably matter to me, oldest first.
     pub fn catch_up(&self, chat: &str, since: i64, limit: u32) -> Result<Vec<Message>> {
-        self.list(chat, None, since - 1, limit, true)
+        self.list(chat, None, since - 1, limit, true, 0)
     }
 
     /// One person's status updates from the last 24 hours, oldest first.
     pub fn status_of(&self, jid: &str, now: i64) -> Result<Vec<Message>> {
-        self.list(STATUS, Some(jid), now - 86_400, 200, false)
+        self.list(STATUS, Some(jid), now - 86_400, 200, false, 0)
     }
 
-    fn list(&self, chat: &str, sender: Option<&str>, after: i64, limit: u32, matters: bool) -> Result<Vec<Message>> {
+    fn list(&self, chat: &str, sender: Option<&str>, after: i64, limit: u32, matters: bool, skip: u32) -> Result<Vec<Message>> {
         let mut query = self.0.prepare(
             &format!("SELECT m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, {NAME}, m.kind, m.starred, m.pinned > unixepoch()
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
              WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4
                AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
                  OR (SELECT count(*) FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.emoji != '') >= 3)))
-             ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2"),
+             ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2 OFFSET ?6"),
         )?;
         let mut rows: Vec<Message> = query
-            .query_map(params![chat, limit, sender, after, matters], |r| {
+            .query_map(params![chat, limit, sender, after, matters, skip], |r| {
                 let jid: String = r.get(1)?;
                 let name: Option<String> = r.get(7)?;
                 let mine = r.get(2)?;
@@ -827,7 +1023,7 @@ pub fn fill_demo(store: &Store) -> Result<()> {
         for (user, name) in people {
             s.set_name(&format!("{user}@s.whatsapp.net"), name, NameSource::Contact)?;
         }
-        let chats = [("1@g.us", Some("Family group"), 1000, 3), ("101@s.whatsapp.net", None, 12, 0), ("2@g.us", Some("Work"), 40, 0), ("102@s.whatsapp.net", None, 7, 1)];
+        let chats = [("1@g.us", Some("Family group"), 1000, 3), ("101@s.whatsapp.net", None, 12, 0), ("2@g.us", Some("Work"), 40, 0), ("102@s.whatsapp.net", None, 13, 1)];
         for (c, (jid, name, count, unread)) in chats.into_iter().enumerate() {
             for i in 0..count {
                 let mine = i % 3 == 1;
@@ -839,7 +1035,7 @@ pub fn fill_demo(store: &Store) -> Result<()> {
                     text: if jid == "1@g.us" && i == 997 { "GIF".into() } else { lines[i % lines.len()].into() },
                     quote: (i % 9 == 4).then(|| lines[0].into()),
                     time: now - (count - i) as i64 * 700 - c as i64 * 9000,
-                    status: if i % 2 == 0 { READ } else { DELIVERED },
+                    status: if jid == "102@s.whatsapp.net" { [READ, DELIVERED, SENT, SENDING][i / 3 % 4] } else if i % 2 == 0 { READ } else { DELIVERED },
                     kind: if jid == "1@g.us" && i == 998 { Kind::Sticker } else if jid == "1@g.us" && i == 997 { Kind::Video } else if jid == "1@g.us" && i > 994 && i % 2 == 0 { Kind::Photo } else { Kind::Text },
                     media: (jid == "1@g.us" && i == 998).then(|| vec![0]),
                     ..Default::default()
@@ -1142,6 +1338,69 @@ mod tests {
         s.clear(a, true, true, 6).unwrap();
         assert!(chat(a).is_none());
         assert_eq!((chat(b).unwrap().unread, s.messages(b, 9).unwrap().len()), (1, 1));
+    }
+
+    #[test]
+    fn reminders_notes_and_themes_are_kept() {
+        let (s, _) = temp("extras");
+        let c = "7@s.whatsapp.net";
+        s.add(c, &msg("a", false, 5), true).unwrap();
+        s.add(c, &msg("b", false, 6), true).unwrap();
+        s.remind(c, "b", Some(200)).unwrap();
+        s.remind(c, "a", Some(100)).unwrap();
+        s.reminded(c, "a").unwrap();
+        assert_eq!(s.reminders().unwrap().iter().map(|r| (r.id.as_str(), r.due, r.told)).collect::<Vec<_>>(), [("a", 100, true), ("b", 200, false)]);
+        s.remind(c, "a", Some(300)).unwrap();
+        assert!(!s.reminders().unwrap().iter().any(|r| r.told), "a new time is announced again");
+        s.remind(c, "a", None).unwrap();
+        s.clear(c, false, true, 9).unwrap();
+        assert!(s.reminders().unwrap().is_empty());
+        s.set_note(c, "owes me 50k").unwrap();
+        s.set_theme(c, Some("Forest")).unwrap();
+        s.set_theme("", Some("Light")).unwrap();
+        assert_eq!((s.extras(c), s.extras(""), s.extras("x")), (("owes me 50k".into(), Some("Forest".into())), (String::new(), Some("Light".into())), (String::new(), None)));
+    }
+
+    #[test]
+    fn a_group_message_is_read_when_everyone_read_it() {
+        let (s, _) = temp("ticks");
+        let status = |chat: &str| s.messages(chat, 9).unwrap()[0].status;
+        let mine = Message { id: "m".into(), mine: true, text: "x".into(), time: 5, status: SENT, ..Default::default() };
+        s.add("1@g.us", &mine, false).unwrap();
+        s.add("7@s.whatsapp.net", &mine, false).unwrap();
+        let receipt = |chat: &str, who: &str, read| {
+            s.receipt(chat, "m", who, read, 9).unwrap();
+            s.arrive(chat, "m", if read { READ } else { DELIVERED }).unwrap();
+            status(chat)
+        };
+        assert_eq!(receipt("1@g.us", "a", true), SENT, "the size of the group is not known yet");
+        s.set_size("1@g.us", 3).unwrap();
+        assert_eq!((receipt("1@g.us", "a", true), receipt("1@g.us", "b", false), receipt("1@g.us", "b", true)), (SENT, DELIVERED, READ));
+        assert_eq!((receipt("7@s.whatsapp.net", "7", false), receipt("7@s.whatsapp.net", "7", true)), (DELIVERED, READ));
+    }
+
+    #[test]
+    fn finds_files_counts_and_goes_back_to_a_message() {
+        let (s, _) = temp("find");
+        let c = "7@s.whatsapp.net";
+        s.set_name(c, "Andi", NameSource::Contact).unwrap();
+        for i in 0..200 {
+            s.add(c, &Message { id: format!("{i:03}"), mine: i % 2 == 0, text: if i % 2 == 0 { "ok 👍🏽❤️".into() } else { "yes 😂".into() }, sender: c.into(), time: 86_400 * 10 + i, ..Default::default() }, false).unwrap();
+        }
+        s.add(c, &Message { id: "f".into(), sender: c.into(), text: "📄 Document: Invoice March.pdf".into(), kind: Kind::File, time: 86_400 * 20, ..Default::default() }, false).unwrap();
+        s.add(c, &Message { id: "l".into(), sender: c.into(), text: "https://example.com".into(), time: 86_400 * 21, ..Default::default() }, false).unwrap();
+        let find = |what, words: &str| s.find(what, words, 9).unwrap().into_iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!((find(Find::Files, "invoice"), find(Find::Files, "ANDI"), find(Find::Files, "/01/1970")), (vec!["f".to_string()], vec!["f".into()], vec!["f".into()]));
+        assert_eq!((find(Find::Files, "nobody").len(), find(Find::Links, ""), find(Find::Photos, "").len()), (0, vec!["l".to_string()], 0));
+        for (id, first, place) in [("010", "005", 5), ("199", "194", 5), ("001", "000", 1)] {
+            let around = s.around(c, id).unwrap();
+            assert_eq!((around[0].id.as_str(), around[place].id.as_str()), (first, id));
+            assert!(around.len() <= 50);
+        }
+        let stats = s.stats().unwrap();
+        assert_eq!((stats.sent, stats.received, stats.people, stats.hours.iter().sum::<u32>()), (100, 102, vec![("Andi".into(), 202)], 202));
+        assert_eq!(stats.emoji, [("❤️".to_string(), 100), ("👍🏽".to_string(), 100)]);
+        assert_eq!(emoji("🇮🇩 x 👨‍👩‍👧 1"), ["🇮🇩", "👨‍👩‍👧"]);
     }
 
     #[test]

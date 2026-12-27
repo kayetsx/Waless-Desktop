@@ -908,7 +908,8 @@ async fn groups(shared: &Arc<Shared>, client: &Client) {
                         _ => (None, false),
                     };
                     let community = matches!(g.hierarchy, GroupHierarchy::Community);
-                    s.set_group(&g.id.to_string(), g.subject.as_deref(), parent.as_deref(), community, announce)
+                    s.set_group(&g.id.to_string(), g.subject.as_deref(), parent.as_deref(), community, announce)?;
+                    s.set_size(&g.id.to_string(), g.participant_count.map_or(0, |n| n as usize))
                 })
             })
         });
@@ -1299,7 +1300,6 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
         Event::Receipt(receipt) => {
             let status = match receipt.r#type {
                 ReceiptType::Delivered => store::DELIVERED,
-                // shortcut: in a group the first reader marks it read; count readers when group info exists
                 ReceiptType::Read | ReceiptType::Played => store::READ,
                 ReceiptType::ReadSelf => {
                     let chat = person(client, &receipt.source.chat).await;
@@ -1314,7 +1314,7 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
                 s.together(|s| {
                     receipt.message_ids.iter().try_for_each(|id| {
                         s.receipt(&chat, id.as_ref(), &who, status == store::READ, receipt.timestamp.as_secs())?;
-                        s.raise_status(&chat, id.as_ref(), status)
+                        s.arrive(&chat, id.as_ref(), status)
                     })
                 })
             });

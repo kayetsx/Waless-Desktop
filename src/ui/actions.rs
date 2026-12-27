@@ -9,7 +9,7 @@ use iced::{Center, Element, Fill, Point, Size, Task};
 use super::icon::{self, icon, labeled};
 use super::menu::{PRESSED, WIDTH, card, entry, line, over};
 use super::smooth::smooth;
-use super::{App, avatar, day, local, one_line, row_style, stickers};
+use super::{App, avatar, focus, veil::veil, day, local, one_line, row_style, stickers};
 use crate::media::{self, Cached, Pic};
 use crate::store::{self, Chat, Kind, Message};
 use crate::theme::Colors;
@@ -41,6 +41,7 @@ pub enum Page {
     Info,
     Pin,
     Forward,
+    Remind,
     Delete,
 }
 
@@ -54,6 +55,8 @@ pub enum Msg {
     Copy,
     Do(Act),
     Unpin(String),
+    /// At this time, or not any more.
+    Remind(Option<i64>),
     To(Chat),
     Save(PathBuf),
     CopyPhoto(PathBuf),
@@ -136,6 +139,11 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
         Msg::Do(act) => {
             if let Some(menu) = app.actions.take() {
                 app.ask(Order::Message { chat: menu.chat, id: menu.m.id, act });
+            }
+        }
+        Msg::Remind(due) => {
+            if let Some(menu) = app.actions.take() {
+                return super::update(app, super::Msg::Remind(menu.chat, menu.m.id, due));
             }
         }
         Msg::Unpin(id) => {
@@ -223,6 +231,7 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
                 }
                 rows.push(if m.pinned { entry(icon::UNPIN, "Unpin", false, c, Msg::Do(Act::Pin(None))) } else { entry(icon::PIN, "Pin", true, c, page(Page::Pin)) });
                 rows.push(entry(icon::STAR, if m.starred { "Unstar" } else { "Star" }, false, c, Msg::Do(Act::Star(!m.starred))));
+                rows.push(entry(icon::BELL, "Remind me", true, c, page(Page::Remind)));
                 rows.push(line(c));
             }
             rows.push(entry(icon::DELETE, "Delete", true, c, page(Page::Delete)));
@@ -237,6 +246,14 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
         Page::Pin => {
             let days = |name, days: i64| entry(icon::PIN, name, false, c, Msg::Do(Act::Pin(Some(days))));
             (card(vec![back(), line(c), days("24 hours", 1), days("7 days", 7), days("30 days", 30)], WIDTH, c), 180.0)
+        }
+        Page::Remind => {
+            let mut rows = vec![back(), line(c)];
+            rows.extend(focus::times(&jiff::ZonedDateTime::now()).into_iter().map(|(name, due)| entry(icon::BELL, name, false, c, Msg::Remind(Some(due)))));
+            if app.reminders.iter().any(|r| r.chat == menu.chat && r.id == m.id) {
+                rows.push(entry(icon::CLOSE, "Remove the reminder", false, c, Msg::Remind(None)));
+            }
+            (card(rows, WIDTH, c), 220.0)
         }
         Page::Delete => {
             let act = |everyone| Msg::Do(Act::Delete { everyone, time: m.time });
@@ -253,7 +270,7 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
             let people = app.chats.iter().filter(|chat| !chat.community && chat.name.to_lowercase().contains(&search)).take(30);
             let list = column(people.map(|chat| {
                 let face = avatar(app, &chat.jid, &chat.name, 32, c);
-                button(row![face, one_line(&chat.name, 14.0)].spacing(10).align_y(Center)).padding([5, 12]).width(Fill).style(row_style(false, c)).on_press(super::Msg::Actions(Msg::To(chat.clone()))).into()
+                veil(app.settings.blur, c.text, button(row![face, one_line(&chat.name, 14.0)].spacing(10).align_y(Center)).padding([5, 12]).width(Fill).style(row_style(false, c)).on_press(super::Msg::Actions(Msg::To(chat.clone()))))
             }));
             let top = column![back(), text_input("Forward to...", &menu.search).id("forward").on_input(Msg::Search).style(super::field(c, 10.0)).padding(9)].spacing(6);
             let body = column![Element::from(top).map(super::Msg::Actions), smooth(scrollable(list).height(320))].spacing(6);

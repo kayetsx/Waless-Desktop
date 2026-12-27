@@ -1,6 +1,8 @@
 mod accounts;
 mod actions;
 mod attach;
+mod files;
+mod focus;
 mod icon;
 mod keys;
 mod menu;
@@ -8,8 +10,10 @@ mod moving;
 mod news;
 mod settings;
 mod smooth;
+mod stats;
 mod stickers;
 mod story;
+mod veil;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,6 +30,7 @@ use jiff::tz::TimeZone;
 use self::icon::{icon_button, labeled};
 use self::moving::{Reel, moving};
 use self::smooth::smooth;
+use self::veil::veil;
 use crate::media::{self, Cached, File, Pic, Pixels};
 use crate::settings::{Settings, demo, here, root};
 use crate::store::{self, Chat, Kind, List, Message, Poster, Store};
@@ -65,6 +70,9 @@ enum Tab {
     Chats,
     Status,
     Communities,
+    Files,
+    /// New messages of all accounts.
+    Inbox,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,12 +117,14 @@ enum Step {
 }
 
 /// An account in the list of accounts.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Face {
     id: u32,
     name: String,
     /// Chats with new messages.
-    unread: usize,
+    unread: Arc<Vec<Chat>>,
+    /// It has reminders that were not announced yet.
+    waits: bool,
 }
 
 struct App {
@@ -125,6 +135,24 @@ struct App {
     /// All accounts, this one too.
     faces: Vec<Face>,
     phone: Option<Phone>,
+    /// Chats with new messages, except quiet ones.
+    fresh: Arc<Vec<Chat>>,
+    reminders: Vec<store::Reminder>,
+    /// What focus mode held back.
+    held: Vec<focus::Held>,
+    focus_page: bool,
+    stats: Option<store::Stats>,
+    files: files::Files,
+    /// The theme of this account, and the one of the open chat.
+    look: Option<String>,
+    chat_look: Option<String>,
+    /// My private note about the open chat, and the same while I change it.
+    note: String,
+    noting: Option<String>,
+    /// Showing the messages around this one instead of the newest.
+    at: Option<String>,
+    /// The window's size before it became a small one on top of the others.
+    mini: Option<Size>,
     store: Store,
     link: Link,
     linked: bool,
@@ -209,7 +237,31 @@ enum Msg {
     /// Typing a phone number, or back to the QR code.
     Phone(Option<String>),
     GetCode,
-    /// The next four are handled by `accounts`.
+    /// Opens a chat, at one of its messages if there is one.
+    Goto(String, Option<String>),
+    /// Back from an old message.
+    Newest,
+    /// Remind me of a message at a time, or not any more.
+    Remind(String, String, Option<i64>),
+    /// Start changing the note, or go on.
+    Noting(Option<String>),
+    SaveNote,
+    ThemeFor(String, Option<String>),
+    FocusPage(bool),
+    /// For this many hours; 0 ends it.
+    Focusing(i64),
+    /// I have seen what I missed.
+    Seen,
+    Blur,
+    Stats(bool),
+    Files(files::Msg),
+    /// A saved text goes to the message box.
+    Insert(String),
+    Mini(bool),
+    Shrink(Size),
+    /// The next six are handled by `accounts`.
+    Clock,
+    Visit(u32, String),
     Account(u32),
     NewAccount,
     RemoveAccount,
@@ -308,7 +360,7 @@ fn use_emoji(own: &std::path::Path) {
 }
 
 fn look(app: &App) -> Theme {
-    let c = app.settings.theme.colors();
+    let c = app.colors();
     let palette = iced::theme::Palette { background: c.background, text: c.text, primary: c.accent, ..Theme::Dark.palette() };
     Theme::custom_with_fn(app.settings.theme.name.clone(), palette, move |palette| {
         let mut all = iced::theme::palette::Extended::generate(palette);
@@ -344,6 +396,18 @@ fn new(id: u32, store: Store, settings: Settings) -> App {
         me: None,
         faces: Vec::new(),
         phone: None,
+        fresh: Arc::default(),
+        reminders: Vec::new(),
+        held: Vec::new(),
+        focus_page: false,
+        stats: None,
+        files: files::Files::default(),
+        look: None,
+        chat_look: None,
+        note: String::new(),
+        noting: None,
+        at: None,
+        mini: None,
         store,
         link: if linked { Link::Starting } else { Link::Off(String::new()) },
         linked: linked || demo(),
@@ -408,7 +472,19 @@ fn subscription(app: &App) -> Subscription<Msg> {
         iced::Event::Window(window::Event::CloseRequested) => Some(Msg::Close),
         _ => None,
     });
-    Subscription::batch([window, beat, Subscription::run(tray::events).map(Msg::Tray)])
+    let clock = if app.settings.focus > 0 || app.faces.iter().any(|face| face.waits) { Subscription::run(clock).map(|()| Msg::Clock) } else { Subscription::none() };
+    Subscription::batch([window, clock, beat, Subscription::run(tray::events).map(Msg::Tray)])
+}
+
+/// A slow beat for reminders and focus mode. It ends by itself when nobody listens.
+fn clock() -> impl futures::Stream<Item = ()> {
+    let (mut tx, rx) = futures::channel::mpsc::channel(1);
+    std::thread::spawn(move || {
+        while futures::executor::block_on(futures::SinkExt::send(&mut tx, ())).is_ok() {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
+    rx
 }
 
 fn to_end() -> Task<Msg> {
@@ -422,6 +498,33 @@ fn write() -> Task<Msg> {
 }
 
 impl App {
+    fn themed(&self, name: Option<&String>) -> Option<Colors> {
+        name.and_then(|name| self.settings.themes().find(|theme| theme.name == *name)).map(|theme| theme.colors())
+    }
+
+    fn colors(&self) -> Colors {
+        self.themed(self.look.as_ref()).unwrap_or_else(|| self.settings.theme.colors())
+    }
+
+    /// The open chat may have colors of its own.
+    fn chat_colors(&self) -> Colors {
+        self.themed(self.chat_look.as_ref()).unwrap_or_else(|| self.colors())
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(problem) = self.settings.save(&root()) {
+            self.notice = format!("Could not save settings: {problem}");
+        }
+    }
+
+    /// Says so when something of mine could not be stored.
+    fn stored(&mut self, done: rusqlite::Result<()>) {
+        if let Err(problem) = done {
+            self.notice = format!("Could not save that: {problem}");
+        }
+        self.reload();
+    }
+
     fn order(&self, order: Order) -> bool {
         self.orders.as_ref().is_some_and(|o| o.unbounded_send(order).is_ok())
     }
@@ -446,6 +549,9 @@ impl App {
             chat.blocked = self.blocked.contains(&chat.jid);
         }
         self.me = self.store.me().map(|(number, name)| name.unwrap_or_else(|| format!("+{number}")));
+        self.fresh = Arc::new(self.chats.iter().filter(|chat| chat.unread > 0 && !chat.archived && !chat.muted && !chat.community).cloned().collect());
+        self.reminders = self.store.reminders().unwrap_or_default();
+        self.look = self.store.extras("").1;
         self.lists = self.store.lists().unwrap_or_default();
         if let Filter::List(id) = &self.filter
             && !self.lists.iter().any(|list| list.id == *id)
@@ -463,7 +569,9 @@ impl App {
         if let Some(fresh) = self.chats.iter().find(|c| c.jid == open.jid) {
             *open = fresh.clone();
         }
+        (self.note, self.chat_look) = self.store.extras(&open.jid);
         self.messages = match self.missed.get(&open.jid).filter(|_| self.catching) {
+            _ if let Some(at) = &self.at => self.store.around(&open.jid, at),
             Some(since) => self.store.catch_up(&open.jid, *since, self.limit),
             None => self.store.messages(&open.jid, self.limit),
         }
@@ -481,6 +589,7 @@ impl App {
             self.drafts.insert(chat.jid, (draft, files));
         }
         (self.panel, self.actions, self.replying, self.adding) = (None, None, None, None);
+        (self.at, self.noting, self.chat_look) = (None, None, None);
     }
 
     /// What is being written in a chat, open or not.
@@ -494,7 +603,9 @@ impl App {
 
     /// Tells people their messages were read, only while I can actually see them.
     fn mark_read(&mut self) {
+        // Looking at an old message is not reading the new ones.
         if self.focused
+            && self.at.is_none()
             && self.page.is_none()
             && self.tab != Tab::Status
             && let Some(open) = &self.open
@@ -671,8 +782,77 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 app.link = Link::Starting;
             }
         }
+        Msg::Goto(chat, message) => {
+            let Some(chat) = app.chats.iter().find(|c| c.jid == chat).cloned() else {
+                app.notice = "That chat is not here any more.".into();
+                return Task::none();
+            };
+            (app.page, app.viewer, app.story, app.menu, app.actions) = (None, None, None, None, None);
+            if app.tab == Tab::Status {
+                app.tab = Tab::Chats;
+            }
+            let id = chat.jid.clone();
+            let message = message.filter(|m| app.store.writer(&id, m).is_some());
+            return open(app, chat, message);
+        }
+        Msg::Newest => {
+            app.at = None;
+            app.limit = PAGE;
+            app.reload();
+            return Task::batch([to_end(), write()]);
+        }
+        Msg::Remind(chat, id, due) => {
+            let done = app.store.remind(&chat, &id, due);
+            app.stored(done);
+        }
+        Msg::Noting(text) => {
+            app.noting = Some(text.unwrap_or_else(|| app.note.clone()));
+            return iced::widget::operation::focus("note");
+        }
+        Msg::SaveNote => {
+            if let (Some(note), Some(chat)) = (app.noting.take(), app.open.as_ref().map(|c| c.jid.clone())) {
+                let done = app.store.set_note(&chat, note.trim());
+                app.stored(done);
+            }
+            return write();
+        }
+        Msg::ThemeFor(chat, theme) => {
+            let done = app.store.set_theme(&chat, theme.as_deref());
+            app.stored(done);
+        }
+        Msg::FocusPage(show) => app.focus_page = show,
+        Msg::Focusing(hours) => {
+            app.focus_page = false;
+            app.settings.focus = if hours > 0 { jiff::Timestamp::now().as_second() + hours * 3600 } else { 0 };
+            app.save_settings();
+        }
+        Msg::Seen => app.held.clear(),
+        Msg::Blur => {
+            app.settings.blur = !app.settings.blur;
+            app.save_settings();
+        }
+        Msg::Stats(show) => match show.then(|| app.store.stats()).transpose() {
+            Ok(stats) => app.stats = stats,
+            Err(problem) => app.notice = format!("Could not count: {problem}"),
+        },
+        Msg::Files(msg) => return files::update(app, msg),
+        Msg::Insert(words) => {
+            app.draft = words;
+            return focus::write_end();
+        }
+        Msg::Mini(true) => return window::latest().and_then(|id| window::size(id).map(Msg::Shrink)),
+        Msg::Shrink(size) => {
+            app.mini = Some(size);
+            return window::latest().and_then(|id| {
+                Task::batch([window::maximize(id, false), window::resize(id, Size::new(400.0, 580.0)), window::set_level(id, window::Level::AlwaysOnTop)])
+            });
+        }
+        Msg::Mini(false) => {
+            let Some(size) = app.mini.take() else { return Task::none() };
+            return window::latest().and_then(move |id| Task::batch([window::resize(id, size), window::set_level(id, window::Level::Normal)]));
+        }
         // `accounts` takes these.
-        Msg::Account(_) | Msg::NewAccount | Msg::RemoveAccount | Msg::Quit => {}
+        Msg::Clock | Msg::Visit(..) | Msg::Account(_) | Msg::NewAccount | Msg::RemoveAccount | Msg::Quit => {}
         Msg::Wa(update) => return on_wa(app, update),
         Msg::Focus(focused) => {
             app.focused = focused;
@@ -697,13 +877,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             let show = window::latest().and_then(|id| {
                 Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)])
             });
-            let chat = chat.and_then(|(_, jid)| app.chats.iter().find(|c| c.jid == jid).cloned());
-            let Some(chat) = chat else { return show };
-            app.page = None;
-            app.viewer = None;
-            app.story = None;
+            let Some((_, chat, message)) = chat else { return show };
             app.tab = Tab::Chats;
-            return Task::batch([show, update(app, Msg::Open(chat))]);
+            return Task::batch([show, update(app, Msg::Goto(chat, message))]);
         }
         Msg::Tab(tab) => {
             app.page = None;
@@ -714,6 +890,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.reload();
             if tab == Tab::Status {
                 app.order(Order::Audience);
+            }
+            if tab == Tab::Files {
+                files::search(app);
             }
             return to_end();
         }
@@ -829,9 +1008,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.news = show;
             if !show && app.settings.seen != news::VERSION {
                 app.settings.seen = news::VERSION.into();
-                if let Err(problem) = app.settings.save(&root()) {
-                    app.notice = format!("Could not save settings: {problem}");
-                }
+                app.save_settings();
             }
         }
         Msg::Catching(on) => {
@@ -899,20 +1076,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             };
             return story::update(app, msg);
         }
-        Msg::Open(chat) => {
-            app.leave();
-            (app.draft, app.attached) = app.drafts.remove(&chat.jid).unwrap_or_default();
-            app.catching = false;
-            app.open = Some(chat);
-            app.forget_pictures();
-            app.limit = PAGE;
-            app.messages.clear();
-            app.reload();
-            if app.messages.iter().any(lost) && app.open.as_ref().is_some_and(|chat| !app.recovered.contains(&chat.jid)) {
-                app.recover();
-            }
-            return Task::batch([to_end(), write()]);
-        }
+        Msg::Open(chat) => return open(app, chat, None),
         Msg::Older => {
             app.limit += PAGE;
             app.reload();
@@ -932,6 +1096,15 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Filter(f) => app.filter = f,
         Msg::Draft(s) => app.draft = s,
         Msg::Send => {
+            // The whole name of a saved text and Enter: first the text, to look at it before it goes.
+            let named = app.draft.trim().strip_prefix('/').map(str::to_lowercase);
+            if let Some((_, words)) = app.settings.replies.iter().find(|(name, _)| Some(name) == named.as_ref()) {
+                app.draft = words.clone();
+                return focus::write_end();
+            }
+            if app.at.is_some() {
+                let _ = update(app, Msg::Newest);
+            }
             let text = app.draft.trim();
             if !app.attached.is_empty() {
                 let Some(chat) = app.open.as_ref().map(|c| c.jid.clone()) else { return Task::none() };
@@ -967,6 +1140,13 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if matches!(msg, settings::Msg::AddAccount) {
                 return Task::done(Msg::NewAccount);
             }
+            if let settings::Msg::AccountTheme(theme) = &msg {
+                let done = app.store.set_theme("", theme.as_deref());
+                app.stored(done);
+            }
+            if matches!(msg, settings::Msg::Stats) {
+                return update(app, Msg::Stats(true));
+            }
             if matches!(msg, settings::Msg::News) {
                 app.news = true;
             }
@@ -976,6 +1156,25 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
     }
     Task::none()
+}
+
+/// Opens a chat, at `message` if there is one.
+fn open(app: &mut App, chat: Chat, message: Option<String>) -> Task<Msg> {
+    app.leave();
+    (app.draft, app.attached) = app.drafts.remove(&chat.jid).unwrap_or_default();
+    app.catching = false;
+    app.open = Some(chat);
+    app.at = message;
+    app.forget_pictures();
+    app.limit = PAGE;
+    app.messages.clear();
+    app.reload();
+    if app.messages.iter().any(lost) && app.open.as_ref().is_some_and(|chat| !app.recovered.contains(&chat.jid)) {
+        app.recover();
+    }
+    // The message asked for is near the top.
+    let place = if app.at.is_some() { iced::widget::operation::snap_to("messages", scrollable::RelativeOffset::END) } else { to_end() };
+    Task::batch([place, write()])
 }
 
 fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
@@ -1025,12 +1224,8 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             }
         }
         Update::Notify { chat, title, body } => {
-            if app.settings.notify && !app.focused {
-                let title = match &app.me {
-                    Some(me) if app.faces.len() > 1 => format!("{title} ({me})"),
-                    _ => title,
-                };
-                tray::notify(&title, &body, Some((app.id, chat)));
+            if !app.focused {
+                app.announce(chat, title, body);
             }
         }
         Update::Audience(who) => app.composer.audience = Some(who),
@@ -1121,27 +1316,40 @@ fn view(app: &App) -> Element<'_, Msg> {
 
 fn screen(app: &App) -> Element<'_, Msg> {
     if app.news {
-        return stack![window_view(app), news::view(app.settings.theme.colors())].into();
+        return stack![window_view(app), news::view(app.colors())].into();
+    }
+    if let Some(stats) = &app.stats {
+        return stack![window_view(app), stats::view(stats, app.settings.blur, app.colors())].into();
+    }
+    if app.focus_page {
+        return stack![window_view(app), focus::view(app, app.colors())].into();
     }
     if let Some(story) = &app.story {
         return story::view(app, story);
     }
     if let Some(menu) = &app.actions {
-        return stack![window_view(app), responsive(move |size| actions::view(app, menu, size, app.settings.theme.colors()))].into();
+        return stack![window_view(app), responsive(move |size| actions::view(app, menu, size, app.colors()))].into();
     }
     if let Some(menu) = &app.menu {
-        return stack![window_view(app), responsive(move |size| menu::view(app, menu, size, app.settings.theme.colors()))].into();
+        return stack![window_view(app), responsive(move |size| menu::view(app, menu, size, app.colors()))].into();
     }
     let Some(photo) = &app.viewer else { return window_view(app) };
     let photo = container(image(photo.clone()).content_fit(ContentFit::Contain)).center(Fill).padding(24).style(fill(Color::BLACK.scale_alpha(0.88), 0.0));
-    let bar = app.viewing.as_ref().map(|file| actions::viewing(file.clone(), app.settings.theme.colors()));
+    let bar = app.viewing.as_ref().map(|file| actions::viewing(file.clone(), app.colors()));
     stack![window_view(app), opaque(mouse_area(photo).on_press(Msg::CloseView))].push(bar).into()
 }
 
 fn window_view(app: &App) -> Element<'_, Msg> {
     responsive(move |size| {
-        let c = app.settings.theme.colors();
+        let c = app.colors();
         let narrow = size.width < 700.0;
+        let talk = |narrow| {
+            let c = app.chat_colors();
+            container(conversation(app, c, narrow)).style(move |_| container::Style { text_color: Some(c.text), background: Some(c.background.into()), ..Default::default() })
+        };
+        if app.mini.is_some() && app.page.is_none() && app.linked && app.open.is_some() && app.tab != Tab::Status {
+            return talk(true).into();
+        }
         let mut panes = row![rail(app, c)];
         if let Some(page) = &app.page {
             let account = match (&app.link, app.linked) {
@@ -1150,7 +1358,7 @@ fn window_view(app: &App) -> Element<'_, Msg> {
                 _ => "Linked, not connected right now.",
             };
             let online = matches!(app.link, Link::Online);
-            return panes.push(page.view(&app.settings, account, online, c).map(Msg::Settings)).into();
+            return panes.push(page.view(&app.settings, account, app.look.as_deref(), online, c).map(Msg::Settings)).into();
         }
         if !app.linked {
             return panes.push(login(app, c)).into();
@@ -1160,7 +1368,7 @@ fn window_view(app: &App) -> Element<'_, Msg> {
             panes = panes.push(container(side(app, c)).width(if narrow { Fill } else { (size.width * 0.42).clamp(320.0, 540.0).into() }));
         }
         if !narrow || reading {
-            panes = panes.push(if app.tab == Tab::Status { status(app, c, narrow) } else { conversation(app, c, narrow) });
+            panes = panes.push(if app.tab == Tab::Status { status(app, c, narrow) } else { talk(narrow).into() });
         }
         panes.into()
     })
@@ -1244,8 +1452,12 @@ fn rail(app: &App, c: Colors) -> Element<'_, Msg> {
         tab(icon::CHATS, "Chats", Tab::Chats),
         tab(icon::STATUS, "Status", Tab::Status),
         tab(icon::COMMUNITY, "Communities", Tab::Communities),
+        tab(icon::FOLDER, "Files, photos and links", Tab::Files),
+        (app.faces.len() > 1).then(|| tab(icon::INBOX, "New messages in all accounts", Tab::Inbox)),
         space().height(Fill),
         (app.faces.len() > 1).then(|| column(app.faces.iter().map(|face| account(face, face.id == app.id, c))).spacing(6)),
+        icon_button(if app.settings.blur { icon::HIDE } else { icon::SHOW }, if app.settings.blur { "Stop blurring" } else { "Blur names and messages" }, app.settings.blur, c, Position::Right, Msg::Blur),
+        icon_button(icon::MOON, "Focus mode", app.focusing(), c, Position::Right, Msg::FocusPage(true)),
         icon_button(icon::SETTINGS, "Settings", settings, c, Position::Right, Msg::ShowSettings),
     ].spacing(6).align_x(Center))
     .padding([16, 4])
@@ -1264,8 +1476,9 @@ fn account<'a>(face: &'a Face, on: bool, c: Colors) -> Element<'a, Msg> {
         border: Border { color: if on { c.accent } else { Color::TRANSPARENT }, width: 2.0, radius: 20.0.into() },
         ..Default::default()
     });
-    let count = (face.unread > 0 && !on).then(|| {
-        let count = text(if face.unread > 99 { "99+".into() } else { face.unread.to_string() }).size(10).color(theme::ink(c.accent));
+    let unread = face.unread.len();
+    let count = (unread > 0 && !on).then(|| {
+        let count = text(if unread > 99 { "99+".into() } else { unread.to_string() }).size(10).color(theme::ink(c.accent));
         container(container(count).padding([1, 5]).style(fill(c.accent, 7.0))).align_right(40)
     });
     let name = container(text(&face.name).size(12).color(theme::ink(c.text))).padding([4, 9]).style(fill(c.text, 6.0));
@@ -1465,8 +1678,9 @@ fn chat_row<'a>(app: &App, chat: &'a Chat, c: Colors) -> Element<'a, Msg> {
     let row = list_row(face, name, last, side.into(), on, c, Msg::Open(chat.clone()));
     // Someone found by searching my contacts has no chat to change yet.
     if chat.time == 0 && !chat.archived {
-        return row;
+        return veil(app.settings.blur, c.text, row);
     }
+    let row = veil(app.settings.blur, c.text, row);
     mouse_area(row).on_right_press(Msg::Menu(menu::Msg::Open(chat.clone()))).into()
 }
 
@@ -1479,7 +1693,7 @@ fn poster_row<'a>(app: &App, p: &'a Poster, c: Colors) -> Element<'a, Msg> {
         border: Border { color: ring, width: 2.0, radius: 16.0.into() },
         ..Default::default()
     });
-    list_row(face.into(), &p.name, posted, text(p.count).size(12).into(), on, c, Msg::Poster(p.clone()))
+    veil(app.settings.blur, c.text, list_row(face.into(), &p.name, posted, text(p.count).size(12).into(), on, c, Msg::Poster(p.clone())))
 }
 
 fn note<'a>(words: &'a str) -> Element<'a, Msg> {
@@ -1492,6 +1706,8 @@ fn side(app: &App, c: Colors) -> Element<'_, Msg> {
         Tab::Chats => "Chats",
         Tab::Status => "Status",
         Tab::Communities => "Communities",
+        Tab::Files => "Files",
+        Tab::Inbox => "All accounts",
     };
     let mut head = row![].spacing(10).align_y(Center);
     if app.archive {
@@ -1519,7 +1735,14 @@ fn side(app: &App, c: Colors) -> Element<'_, Msg> {
         Link::Offline => list.push(text("No connection. Trying again...").size(13)),
         _ => list,
     };
+    list = list.push(focus::alerts(app, c));
     let rows = match app.tab {
+        Tab::Files => {
+            let (top, rows) = files::view(app, c);
+            list = list.push(top);
+            rows
+        }
+        Tab::Inbox => focus::inbox(app, c),
         Tab::Chats => {
             list = list.push(text_input("Search or start a chat", &app.search).id("search").on_input(Msg::Search).style(field(c, 10.0)).padding(11).icon(text_input::Icon {
                 font: icon::FONT,
@@ -1601,6 +1824,9 @@ fn chat_rows(app: &App, c: Colors) -> Element<'_, Msg> {
     let searching = !app.search.trim().is_empty();
     let shown = visible(&app.chats, &app.lists, &app.search, &app.filter, app.archive);
     let mut rows = column![];
+    if app.filter == Filter::Waiting && !searching {
+        rows = rows.push(focus::reminders(app, c));
+    }
     let mut archived = app.chats.iter().filter(|chat| chat.archived && !chat.community).peekable();
     if archived.peek().is_some() && !app.archive && !searching && app.filter == Filter::All {
         let unread = archived.filter(|chat| chat.unread > 0 || chat.marked).count();
@@ -1719,8 +1945,13 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     if narrow {
         header = header.push(icon_button(icon::BACK, "Back", false, c, Position::Bottom, Msg::Back));
     }
-    header = header.push(avatar(app, &chat.jid, &chat.name, 40, c)).push(one_line(&chat.name, 17.0));
-    if chat.time > 0 {
+    let who = row![avatar(app, &chat.jid, &chat.name, 40, c), one_line(&chat.name, 17.0)].spacing(12).align_y(Center);
+    header = header.push(container(veil(app.settings.blur, c.text, who)).width(Fill));
+    let mini = app.mini.is_some();
+    if !mini {
+        header = header.push(icon_button(icon::NOTE, "Private note", !app.note.is_empty(), c, Position::Bottom, Msg::Noting(None)));
+    }
+    if chat.time > 0 && !mini {
         let pin = if chat.pinned { "Unpin" } else { "Pin to top" };
         let archive = if chat.archived { "Move out of archive" } else { "Archive" };
         header = header
@@ -1728,8 +1959,10 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
             .push(icon_button(icon::ARCHIVE, archive, chat.archived, c, Position::Bottom, Msg::SetArchived(chat.jid.clone(), !chat.archived)));
     }
 
+    header = header.push(if mini { icon_button(icon::FULL, "Normal window", false, c, Position::Bottom, Msg::Mini(false)) } else { icon_button(icon::MINI, "Small window on top", false, c, Position::Bottom, Msg::Mini(true)) });
+
     let mut lines = column![].spacing(6).padding([12, 24]);
-    if app.messages.len() as u32 == app.limit {
+    if app.messages.len() as u32 == app.limit && app.at.is_none() {
         lines = lines.push(container(pill("Show older messages", false, c, Msg::Older)).center_x(Fill));
     }
     let mut before: Option<(&Message, String)> = None;
@@ -1748,8 +1981,19 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
         lines = lines.push(container(text(if app.catching { "Nothing here mentions you, and there are no links, files or polls." } else { "No messages yet." }).color(c.text.scale_alpha(0.75))).center_x(Fill).padding(24));
     }
     let mut body = column![container(header).padding(10).width(Fill).style(fill(c.panel, 0.0))].width(Fill);
+    if let Some(note) = &app.noting {
+        let edit = text_input("Only you can see this note", note).id("note").on_input(|n| Msg::Noting(Some(n))).on_submit(Msg::SaveNote).style(field(c, 8.0)).size(14).padding(8);
+        body = body.push(container(row![icon::icon(icon::NOTE, 14.0), edit, labeled(icon::SAVE, "Save", true, c, Msg::SaveNote)].spacing(12).align_y(Center)).padding([6, 14]).style(fill(c.panel, 0.0)));
+    } else if !app.note.is_empty() {
+        let line = container(row![icon::icon(icon::NOTE, 14.0).color(c.accent), text(&app.note).size(13).width(Fill)].spacing(12).align_y(Center)).padding([6, 14]);
+        body = body.push(container(veil(app.settings.blur, c.text, mouse_area(line).on_press(Msg::Noting(None)))).width(Fill).style(fill(c.panel, 0.0)));
+    }
     if let Some(m) = &app.pinned {
-        body = body.push(actions::pinned(m, c));
+        body = body.push(veil(app.settings.blur, c.text, actions::pinned(m, c)));
+    }
+    if app.at.is_some() {
+        let bar = row![one_line("These are older messages.", 13.0), labeled(icon::DOWN, "Go to the newest", true, c, Msg::Newest)].spacing(8).align_y(Center);
+        body = body.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
     }
     if app.missed.contains_key(&chat.jid) {
         let words = if app.catching { "Mentions, answers to you, links, files, polls and popular messages" } else { "You missed a lot here." };
@@ -1765,7 +2009,7 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
         body = body.push(container(text(&app.notice).size(13)).padding([6, 14]).width(Fill).style(fill(c.panel, 0.0)));
     }
     if let Some(m) = &app.replying {
-        body = body.push(actions::replying(m, c));
+        body = body.push(veil(app.settings.blur, c.text, actions::replying(m, c)));
     }
     if !app.attached.is_empty() {
         let files = app.attached.iter().enumerate().map(|(i, (file, preview))| {
@@ -1786,6 +2030,7 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     if let Some(panel) = &app.panel {
         body = body.push(stickers::view(app, panel, c));
     }
+    body = body.push(focus::replies_view(app, c));
     body.push(
         container(container(row![
             flat(icon::PLUS, "Attach", app.adding.is_some(), c, Msg::Adding(attach::Msg::Toggle)),
@@ -1846,6 +2091,20 @@ fn video<'a>(app: &App, pic: Pic, name: &'a str, c: Colors) -> Element<'a, Msg> 
     labeled(icon::PLAY, label, false, c, Msg::Need { pic, fetch: true })
 }
 
+/// How far my message got: a clock while it waits, one tick when sent, two when delivered, two blue ones when read.
+fn ticks<'a>(status: i64, soft: Color, under: Color) -> Element<'a, Msg> {
+    let blue = rgb(if theme::ink(under) == Color::WHITE { 0x53bdeb } else { 0x0277bd });
+    let tick = |color, pad: iced::Padding| container(icon::icon(icon::TICK, 12.0).color(color)).padding(pad);
+    let two = |color| stack![tick(color, iced::Padding::ZERO.right(5)), tick(color, iced::Padding::ZERO.left(5))].into();
+    match status {
+        store::FAILED => text("Not sent").size(11).color(soft).into(),
+        store::SENDING => icon::icon(icon::WAITING, 11.0).color(soft).into(),
+        store::DELIVERED => two(soft),
+        store::READ => two(blue),
+        _ => tick(soft, iced::Padding::ZERO).into(),
+    }
+}
+
 fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) -> Element<'a, Msg> {
     let soft = c.text.scale_alpha(0.75);
     let pic = Pic::Media { chat: chat.into(), id: m.id.clone() };
@@ -1860,14 +2119,6 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     if let Some(quote) = &m.quote {
         body = body.push(container(text(quote).size(13).color(soft)).padding([5, 9]).style(fill(c.text.scale_alpha(0.1), 6.0)));
     }
-    let mark = match m.status {
-        _ if !m.mine => "",
-        store::FAILED => " · Not sent",
-        store::SENDING => " · Sending",
-        store::DELIVERED => " · Delivered",
-        store::READ => " · Read",
-        _ => " · Sent",
-    };
     let caption = match m.kind {
         Kind::Photo => m.text.strip_prefix("📷 Photo: "),
         Kind::Video => m.text.strip_prefix(if is_gif { "GIF: " } else { "🎬 Video: " }),
@@ -1882,7 +2133,10 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     if m.starred {
         foot = foot.push(icon::icon(icon::STARRED, 10.0).color(soft));
     }
-    let foot = foot.push(text(format!("{}{mark}", local(m.time, "%H:%M"))).size(11).color(soft));
+    let foot = foot.push(text(local(m.time, "%H:%M")).size(11).color(soft));
+    // On a photo the time lies on black.
+    let under = if over { Color::BLACK } else { c.mine };
+    let foot = foot.push(m.mine.then(|| ticks(if chat == store::STATUS { m.status.min(store::SENT) } else { m.status }, soft, under)));
     let face: Element<_> = match m.kind {
         Kind::Sticker => picture(app, pic, Size::new(150.0, 150.0), true),
         Kind::Photo => photo(app, pic, c),
@@ -1917,6 +2171,10 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     let edge = if framed { iced::Padding::new(3.0) } else { iced::Padding::from([7, 12]) };
     let back = if m.mine { c.mine } else { c.theirs };
     let mut bubble: Element<_> = container(whole).padding(edge).max_width(460).style(fill(back, 12.0)).into();
+    bubble = veil(app.settings.blur, c.text, bubble);
+    if app.at.as_ref() == Some(&m.id) {
+        bubble = container(bubble).padding(3).style(move |_| container::Style { border: Border { color: c.accent, width: 2.0, radius: 14.0.into() }, ..Default::default() }).into();
+    }
     if chat != store::STATUS {
         let open = |page| Msg::Actions(actions::Msg::Open(m.id.clone(), page));
         let small = |code, page| button(icon::icon(code, 12.0)).padding(5).style(row_style(false, c)).on_press(open(page));
@@ -1973,16 +2231,21 @@ mod tests {
         assert!(names("nobody", Filter::All).is_empty());
     }
 
-    /// Clicks through the real window in memory. With WALESS_SHOTS set to a folder it also saves what it saw.
-    #[test]
-    fn message_menu_and_panel_open_by_mouse() {
-        use iced::advanced::{clipboard, renderer::Headless};
-        use iced::{Event, Point, mouse};
-        use iced_runtime::user_interface::{Cache, UserInterface};
+    /// Uses the real window in memory. With WALESS_SHOTS set to a folder it also saves what it saw.
+    struct Hand {
+        renderer: iced::Renderer,
+        cache: Option<iced_runtime::user_interface::Cache>,
+        shown: u32,
+        name: &'static str,
+        dir: PathBuf,
+    }
 
+    const ROOM: Size = Size::new(1400.0, 900.0);
+
+    fn window(name: &'static str) -> (Hand, App) {
+        use iced::advanced::renderer::Headless;
         use_emoji("none".as_ref());
-        const ROOM: Size = Size::new(1400.0, 900.0);
-        let dir = std::env::temp_dir().join(format!("waless-mouse-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("waless-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir).unwrap();
         store::fill_demo(&store).unwrap();
@@ -1990,105 +2253,121 @@ mod tests {
         app.linked = true;
         app.link = Link::Online;
         app.reload();
-        let chat = app.chats.iter().find(|c| c.name == "Andi").unwrap().clone();
-        let _ = update(&mut app, Msg::Open(chat));
+        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(Font::with_name("Segoe UI"), 16.0.into(), None)).unwrap();
+        (Hand { renderer, cache: Some(Default::default()), shown: 0, name, dir }, app)
+    }
 
-        let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(Font::with_name("Segoe UI"), 16.0.into(), None)).unwrap();
-        let mut cache = Some(Cache::new());
-        let mut shown = 0;
-        let mut act = |app: &mut App, at: Point, then: &[Event]| {
+    impl Hand {
+        fn act(&mut self, app: &mut App, at: iced::Point, then: &[iced::Event]) {
+            use iced::{Event, mouse};
+            use iced_runtime::user_interface::UserInterface;
             let mut events = vec![vec![Event::Mouse(mouse::Event::CursorMoved { position: at })]];
             events.extend(then.iter().map(|event| vec![event.clone()]));
             for events in events {
                 let mut messages = Vec::new();
-                let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
-                let _ = ui.update(&events, mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
-                cache = Some(ui.into_cache());
+                let mut ui = UserInterface::build(view(app), ROOM, self.cache.take().unwrap(), &mut self.renderer);
+                let _ = ui.update(&events, mouse::Cursor::Available(at), &mut self.renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+                self.cache = Some(ui.into_cache());
                 for message in messages.into_iter().filter(|m| !matches!(m, Msg::Need { .. } | Msg::Play(_) | Msg::Rest(_) | Msg::Gone(_))) {
                     let _ = update(app, message);
                 }
             }
             if let Some(folder) = std::env::var_os("WALESS_SHOTS") {
-                let c = app.settings.theme.colors();
-                let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
-                ui.draw(&mut renderer, &look(app), &iced::advanced::renderer::Style { text_color: c.text }, mouse::Cursor::Available(at));
-                cache = Some(ui.into_cache());
-                let pixels = renderer.screenshot(iced::Size::new(1400, 900), 1.0, c.background);
-                image_file(PathBuf::from(folder).join(format!("shot{shown}.png")), pixels);
-                shown += 1;
+                let c = app.colors();
+                let mut ui = UserInterface::build(view(app), ROOM, self.cache.take().unwrap(), &mut self.renderer);
+                ui.draw(&mut self.renderer, &look(app), &iced::advanced::renderer::Style { text_color: c.text }, mouse::Cursor::Available(at));
+                self.cache = Some(ui.into_cache());
+                let pixels = iced::advanced::renderer::Headless::screenshot(&mut self.renderer, iced::Size::new(1400, 900), 1.0, c.background);
+                image_file(PathBuf::from(folder).join(format!("{}{:02}.png", self.name, self.shown)), pixels);
+                self.shown += 1;
             }
-        };
+        }
+    }
+
+    impl Drop for Hand {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn key(name: &str, modifiers: keyboard::Modifiers) -> iced::Event {
+        use iced::keyboard::{Location, key::{NativeCode, Physical}};
+        let (key, text) = if name == "Esc" { (keyboard::Key::Named(Named::Escape), None) } else { (keyboard::Key::Character(name.into()), Some(name.into())) };
+        let physical_key = Physical::Unidentified(NativeCode::Unidentified);
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { modified_key: key.clone(), key, physical_key, location: Location::Standard, modifiers, text, repeat: false })
+    }
+
+    #[test]
+    fn message_menu_and_panel_open_by_mouse() {
+        use iced::{Event, Point, mouse};
+        let (mut hand, mut app) = window("mouse");
+        let chat = app.chats.iter().find(|c| c.name == "Andi").unwrap().clone();
+        let _ = update(&mut app, Msg::Open(chat));
         let click = |button| [Event::Mouse(mouse::Event::ButtonPressed(button)), Event::Mouse(mouse::Event::ButtonReleased(button))];
         let (left, right) = (click(mouse::Button::Left), click(mouse::Button::Right));
 
         // The last message is at the bottom left of the conversation.
         let last = Point::new(660.0, 815.0);
-        act(&mut app, last, &[]);
-        act(&mut app, last, &right);
+        hand.act(&mut app, last, &[]);
+        hand.act(&mut app, last, &right);
         assert!(app.actions.is_some(), "right-click opens the menu");
         let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Info)));
-        act(&mut app, last, &[]);
+        hand.act(&mut app, last, &[]);
         let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Forward)));
-        act(&mut app, last, &[]);
+        hand.act(&mut app, last, &[]);
         let _ = update(&mut app, Msg::Actions(actions::Msg::Page(actions::Page::Emoji)));
-        act(&mut app, last, &[]);
-        act(&mut app, Point::new(1390.0, 20.0), &left);
+        hand.act(&mut app, last, &[]);
+        hand.act(&mut app, Point::new(1390.0, 20.0), &left);
         assert!(app.actions.is_none(), "a click beside it closes it");
         let id = app.messages.last().unwrap().id.clone();
         let _ = update(&mut app, Msg::Actions(actions::Msg::Open(id, actions::Page::React)));
-        act(&mut app, last, &[]);
+        hand.act(&mut app, last, &[]);
         let _ = update(&mut app, Msg::Actions(actions::Msg::Reply));
         assert!(app.replying.is_some() && app.actions.is_none());
-        act(&mut app, last, &[]);
-        act(&mut app, Point::new(SMILEY.0, SMILEY.1), &left);
+        hand.act(&mut app, last, &[]);
+        hand.act(&mut app, Point::new(SMILEY.0, SMILEY.1), &left);
         assert!(app.panel.is_some(), "the smiley opens the panel");
         let _ = update(&mut app, Msg::Panel(stickers::Msg::Face(stickers::Face::Gif)));
-        act(&mut app, last, &[]);
+        hand.act(&mut app, last, &[]);
         let group = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
         let _ = update(&mut app, Msg::Open(group));
         let mut png = Vec::new();
         let blend = ::image::RgbImage::from_fn(600, 1300, |x, y| ::image::Rgb([(x / 3) as u8, 120, (y / 6) as u8]));
         blend.write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png).unwrap();
         app.pictures.insert(Pic::Media { chat: "1@g.us".into(), id: "996".into() }, handle(media::decode_photo(&png).unwrap()));
-        act(&mut app, last, &[]);
+        hand.act(&mut app, last, &[]);
         app.viewer = Some(handle(media::decode(&png, LARGE).unwrap()));
         app.viewing = Some("x".into());
-        act(&mut app, last, &[]);
-        act(&mut app, last, &left);
+        hand.act(&mut app, last, &[]);
+        hand.act(&mut app, last, &left);
         assert!(app.viewer.is_none(), "a click closes the photo");
 
         // Keys go through the same window, with the message box focused, which would swallow them.
-        let key = |key: &str, modifiers| {
-            use iced::keyboard::{Location, key::{NativeCode, Physical}};
-            let (key, text) = if key == "Esc" { (keyboard::Key::Named(Named::Escape), None) } else { (keyboard::Key::Character(key.into()), Some(key.into())) };
-            let physical_key = Physical::Unidentified(NativeCode::Unidentified);
-            Event::Keyboard(keyboard::Event::KeyPressed { modified_key: key.clone(), key, physical_key, location: Location::Standard, modifiers, text, repeat: false })
-        };
         use iced::keyboard::Modifiers;
         let input = Point::new(900.0, 865.0);
         let [press, release] = left.clone();
         let none = Modifiers::empty();
-        act(&mut app, input, &[press, release, key("h", none), key("r", Modifiers::ALT)]);
+        hand.act(&mut app, input, &[press, release, key("h", none), key("r", Modifiers::ALT)]);
         assert_eq!((app.draft.as_str(), app.replying.is_some()), ("h", true), "Alt+R replies and types nothing");
-        act(&mut app, input, &[key("e", Modifiers::CTRL | Modifiers::ALT)]);
+        hand.act(&mut app, input, &[key("e", Modifiers::CTRL | Modifiers::ALT)]);
         assert!(app.panel.is_some());
         let picture = media::decode(&png, SMALL);
         let file = |name: &str| File { path: name.into(), plain: false };
         let _ = update(&mut app, Msg::Attached(Attached { chat: "1@g.us".into(), files: vec![(file("a.png"), picture.clone()), (file("b.mp4"), picture.clone()), (File { path: "c.pdf".into(), plain: true }, None)], more: true }));
         assert_eq!((app.attached.len(), app.notice.is_empty()), (3, false));
-        act(&mut app, input, &[key("Esc", none)]);
+        hand.act(&mut app, input, &[key("Esc", none)]);
         assert!(app.panel.is_none() && app.attached.len() == 3, "Escape closes one thing at a time");
-        act(&mut app, input, &[]);
-        act(&mut app, input, &[key("Esc", none), key("Esc", none)]);
+        hand.act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[key("Esc", none), key("Esc", none)]);
         assert!(app.attached.is_empty() && app.replying.is_none() && app.open.is_some());
-        act(&mut app, input, &[key("Esc", none)]);
+        hand.act(&mut app, input, &[key("Esc", none)]);
         assert!(app.open.is_none(), "the last one closes the chat");
         let _ = update(&mut app, Msg::Archive(true));
-        act(&mut app, input, &[key("Esc", none)]);
+        hand.act(&mut app, input, &[key("Esc", none)]);
         assert!(!app.archive, "Escape leaves the archive");
-        act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
+        hand.act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
         assert_eq!(app.open.as_ref().map(|c| c.name.as_str()), Some("Andi"));
-        act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
+        hand.act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
         assert_eq!((app.open.as_ref().unwrap().name.as_str(), app.draft.as_str()), ("Family group", "h"), "unsent words are kept");
         // Files that were chosen for another chat, and what could not be sent, wait in their own chat.
         let _ = update(&mut app, Msg::Attached(Attached { chat: "101@s.whatsapp.net".into(), files: vec![(file("a.png"), picture)], more: false }));
@@ -2098,20 +2377,20 @@ mod tests {
         let andi = app.chats.iter().find(|c| c.name == "Andi").unwrap().clone();
         let _ = update(&mut app, Msg::Open(andi));
         assert_eq!((app.attached.len(), app.draft.as_str()), (1, "words"));
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         // The menu behind the +, and its pages.
-        act(&mut app, Point::new(PLUS.0, PLUS.1), &left);
+        hand.act(&mut app, Point::new(PLUS.0, PLUS.1), &left);
         assert!(app.adding.is_some(), "the + opens its menu");
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         for page in [attach::Msg::Contact, attach::Msg::Poll] {
             let _ = update(&mut app, Msg::Adding(page));
-            act(&mut app, input, &[]);
+            hand.act(&mut app, input, &[]);
         }
-        act(&mut app, Point::new(1300.0, 300.0), &left);
+        hand.act(&mut app, Point::new(1300.0, 300.0), &left);
         assert!(app.adding.is_none(), "a click beside it closes it");
         // The two lists of who waits, catching up with a busy group, and the news.
         let _ = update(&mut app, Msg::Filter(Filter::Waiting));
-        act(&mut app, Point::new(300.0, 300.0), &[]);
+        hand.act(&mut app, Point::new(300.0, 300.0), &[]);
         let _ = update(&mut app, Msg::Filter(Filter::All));
         let busy = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
         let _ = update(&mut app, Msg::Open(busy));
@@ -2122,17 +2401,17 @@ mod tests {
         app.open.as_mut().unwrap().unread = 900;
         let _ = update(&mut app, Msg::Focus(true));
         app.orders = None;
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         let all = app.messages.len();
         let _ = update(&mut app, Msg::Catching(true));
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         assert!(app.messages.len() < all);
         let _ = update(&mut app, Msg::Caught);
         assert!(app.messages.len() == all && app.missed.is_empty());
         app.news = true;
         app.settings.seen = news::VERSION.into(); // so the test does not write my real settings
-        act(&mut app, input, &[]);
-        act(&mut app, input, &[key("Esc", none)]);
+        hand.act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[key("Esc", none)]);
         assert!(!app.news && app.open.is_some(), "Escape closes the news first");
         // A photo that left the view gives its memory back but keeps its place.
         let pic = Pic::Media { chat: "1@g.us".into(), id: "996".into() };
@@ -2141,20 +2420,94 @@ mod tests {
         assert!(app.pictures.contains_key(&pic));
         let _ = update(&mut app, Msg::Gone(pic.clone()));
         assert!(!app.pictures.contains_key(&pic) && app.shapes.contains_key(&pic));
-        act(&mut app, input, &[key(",", Modifiers::CTRL | Modifiers::ALT)]);
+        hand.act(&mut app, input, &[key(",", Modifiers::CTRL | Modifiers::ALT)]);
         assert!(app.page.is_some());
         let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -9999.0 } });
-        act(&mut app, input, &[wheel]);
+        hand.act(&mut app, input, &[wheel]);
+    }
+
+    #[test]
+    fn my_own_tools_and_linking_work() {
+        use iced::{Event, Point, mouse};
+        let (mut hand, mut app) = window("tools");
+        let input = Point::new(900.0, 865.0);
+        let none = keyboard::Modifiers::empty();
+        let _ = update(&mut app, Msg::Goto("102@s.whatsapp.net".into(), None));
+        hand.act(&mut app, input, &[]);
+        // Everything of my own: reminders, notes, colors, saved texts, statistics and the rest.
+        let _ = update(&mut app, Msg::Tab(Tab::Chats));
+        let _ = update(&mut app, Msg::Goto("1@g.us".into(), Some("300".into())));
+        assert_eq!((app.messages.len(), app.messages[5].id.as_str()), (50, "300"));
+        let _ = update(&mut app, Msg::Remind("1@g.us".into(), "300".into(), Some(5)));
+        let _ = update(&mut app, Msg::Remind("101@s.whatsapp.net".into(), "9".into(), Some(i64::MAX / 2_000_000_000)));
+        app.remind(6);
+        assert_eq!(app.reminders.iter().filter(|r| r.told).count(), 1);
+        let _ = update(&mut app, Msg::Noting(None));
+        let _ = update(&mut app, Msg::Noting(Some("Birthday 3 May".into())));
+        let _ = update(&mut app, Msg::SaveNote);
+        let _ = update(&mut app, Msg::ThemeFor("1@g.us".into(), Some("Forest".into())));
+        app.settings.replies = vec![("address".into(), "Jalan Mawar 1".into()), ("bank".into(), "Account 123".into())];
+        app.draft = "/a".into();
+        hand.act(&mut app, input, &[]);
+        assert!(app.note == "Birthday 3 May" && app.chat_look.is_some());
+        app.draft = "/Address".into();
+        let _ = update(&mut app, Msg::Send);
+        assert_eq!(app.draft, "Jalan Mawar 1", "Enter shows the text before anything is sent");
+        let _ = update(&mut app, Msg::Newest);
+        assert_eq!(app.messages.last().unwrap().id, "999");
+        app.settings.blur = true;
+        hand.act(&mut app, Point::new(300.0, 300.0), &[]);
+        app.settings.blur = false;
+        app.settings.focus = i64::MAX;
+        app.announce("2@g.us".into(), "Work".into(), "hi".into());
+        app.announce("2@g.us".into(), "Work".into(), "hi".into());
+        app.announce("101@s.whatsapp.net".into(), "Andi".into(), "a favorite gets through".into());
+        assert_eq!((app.held.len(), app.held[0].count), (1, 2));
+        app.settings.focus = 0;
+        let _ = update(&mut app, Msg::Filter(Filter::Waiting));
+        hand.act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Seen);
+        let _ = update(&mut app, Msg::Filter(Filter::All));
+        let _ = update(&mut app, Msg::Tab(Tab::Files));
+        let _ = update(&mut app, Msg::Files(files::Msg::Find(store::Find::Photos)));
+        assert!(!app.files.found.is_empty());
+        hand.act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Stats(true));
+        hand.act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[key("Esc", none)]);
+        assert!(app.stats.is_none());
+        let _ = update(&mut app, Msg::FocusPage(true));
+        hand.act(&mut app, input, &[]);
+        app.focus_page = false;
+        app.mini = Some(Size::new(1100.0, 720.0));
+        hand.act(&mut app, input, &[]);
+        app.mini = None;
+        let _ = update(&mut app, Msg::Tab(Tab::Inbox));
+        app.faces = (0..2).map(|id| Face { id, name: ["Rina", "Shop"][id as usize].into(), unread: app.fresh.clone(), waits: false }).collect();
+        hand.act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Tab(Tab::Chats));
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Open("999".into(), actions::Page::Remind)));
+        hand.act(&mut app, input, &[]);
+        let chat = app.open.clone().unwrap();
+        app.actions = None;
+        let _ = update(&mut app, Msg::Menu(menu::Msg::Open(chat)));
+        hand.act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Menu(menu::Msg::Page(menu::Page::Theme)));
+        hand.act(&mut app, input, &[]);
+        app.menu = None;
+        let _ = update(&mut app, Msg::ShowSettings);
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -760.0 } });
+        hand.act(&mut app, input, &[wheel]);
         // Linking another account with a phone number.
         app.page = None;
         app.linked = false;
         app.link = Link::Off(String::new());
-        app.faces = vec![Face { id: 0, name: "Rina".into(), unread: 0 }, Face { id: 1, name: "Work".into(), unread: 12 }];
-        act(&mut app, input, &[]);
+        app.faces = vec![Face { id: 0, name: "Rina".into(), unread: Arc::default(), waits: false }, Face { id: 1, name: "Work".into(), unread: Arc::new(app.chats[..12].to_vec()), waits: false }];
+        hand.act(&mut app, input, &[]);
         let _ = update(&mut app, Msg::Phone(Some("0812 3456".into())));
         let _ = update(&mut app, Msg::GetCode);
         assert!(matches!(app.link, Link::Off(_)), "a number without its country code goes nowhere");
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         let _ = update(&mut app, Msg::Phone(Some("+62 812-3456-7890".into())));
         let _ = update(&mut app, Msg::GetCode);
         let (orders, mut inbox) = futures::channel::mpsc::unbounded();
@@ -2164,14 +2517,13 @@ mod tests {
         assert!(matches!(inbox.try_recv(), Ok(Order::Code(number)) if number == "6281234567890"));
         assert!(inbox.try_recv().is_err(), "the next QR code does not ask for a second one");
         let _ = on_wa(&mut app, Update::Code(Ok("ABCD1234".into())));
-        act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[]);
         let _ = on_wa(&mut app, Update::Code(Err("Too late.".into())));
         let _ = update(&mut app, Msg::Phone(None));
         assert!(matches!(inbox.try_recv(), Ok(Order::Stop)), "no old QR code is shown again");
         app.phone = Some(Phone::default());
         let _ = on_wa(&mut app, Update::Online);
         assert!(app.linked && app.phone.is_none());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     const PLUS: (f32, f32) = (643.0, 867.0);

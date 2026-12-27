@@ -63,6 +63,19 @@ pub const POLL: char = '\u{E8FD}';
 pub const WAITING: char = '\u{E823}';
 pub const CATCH_UP: char = '\u{E71C}';
 pub const PHONE: char = '\u{E8EA}';
+pub const FOLDER: char = '\u{E8B7}';
+pub const INBOX: char = '\u{E8F2}';
+pub const MOON: char = '\u{E708}';
+pub const HIDE: char = '\u{ED1A}';
+pub const SHOW: char = '\u{E7B3}';
+pub const NOTE: char = '\u{E70B}';
+pub const MINI: char = '\u{E73F}';
+pub const FULL: char = '\u{E740}';
+pub const GLOBE: char = '\u{E774}';
+pub const OPEN: char = '\u{E8A7}';
+pub const CHART: char = '\u{E9D2}';
+pub const QUICK: char = '\u{E945}';
+pub const TICK: char = '\u{E73E}';
 pub const QR: char = '\u{ED14}';
 
 pub fn icon<'a>(code: char, size: f32) -> Text<'a> {

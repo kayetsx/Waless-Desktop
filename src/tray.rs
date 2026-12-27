@@ -19,10 +19,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::media::Pixels;
 use crate::settings::demo;
 
+/// An account, one of its chats, and maybe one message in it.
+pub type Subject = (u32, String, Option<String>);
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// Show the window, and this chat of this account if there is one.
-    Open(Option<(u32, String)>),
+    Open(Option<Subject>),
     Quit,
 }
 
@@ -37,7 +40,7 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Explorer announces with this that it restarted and lost every icon.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// The chat the notification on screen is about.
-static SUBJECT: Mutex<Option<(u32, String)>> = Mutex::new(None);
+static SUBJECT: Mutex<Option<Subject>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -157,7 +160,7 @@ pub fn remove() {
     }
 }
 
-pub fn notify(title: &str, body: &str, chat: Option<(u32, String)>) {
+pub fn notify(title: &str, body: &str, chat: Option<Subject>) {
     let window = WINDOW.load(Ordering::Acquire) as HWND;
     if window.is_null() {
         return;

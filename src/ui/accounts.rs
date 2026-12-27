@@ -4,7 +4,7 @@
 use futures::StreamExt;
 use iced::{Element, Subscription, Task, Theme};
 
-use super::{App, Face, Filter, Link, Msg as Inner, menu, news, quit, to_end};
+use super::{App, Face, Filter, Link, Msg as Inner, Tab, menu, news, quit, to_end};
 use crate::settings::{self, Settings, demo, enter, folder, root};
 use crate::store::Store;
 use crate::{media, tray, wa};
@@ -64,13 +64,26 @@ pub fn update(shell: &mut Shell, (id, msg): Msg) -> Task<Msg> {
         Inner::NewAccount => shell.add(),
         Inner::RemoveAccount => shell.remove(i),
         Inner::Quit => shell.close(),
-        Inner::Tray(tray::Event::Open(Some((to, chat)))) => {
+        Inner::Tray(tray::Event::Open(Some(subject))) => {
+            let switch = shell.show(subject.0);
+            Task::batch([switch, shell.pass(shell.shown, Inner::Tray(tray::Event::Open(Some(subject))))])
+        }
+        Inner::Visit(to, chat) => {
             let switch = shell.show(to);
-            Task::batch([switch, shell.pass(shell.shown, Inner::Tray(tray::Event::Open(Some((to, chat)))))])
+            Task::batch([switch, shell.pass(shell.shown, Inner::Goto(chat, None))])
+        }
+        Inner::Clock => {
+            shell.beat(jiff::Timestamp::now().as_second());
+            Task::none()
         }
         msg => shell.pass(i, msg),
     };
     shell.sync();
+    // The small window is for one chat, and closing that chat closes it.
+    let app = shell.app();
+    if app.mini.is_some() && app.open.is_none() {
+        return Task::batch([task, shell.pass(shell.shown, Inner::Mini(false))]);
+    }
     task
 }
 
@@ -106,12 +119,14 @@ impl Shell {
         let faces: Vec<_> = self.apps.iter().map(|app| Face {
             id: app.id,
             name: app.me.clone().unwrap_or_else(|| "New account".into()),
-            unread: app.chats.iter().filter(|chat| chat.unread > 0 && !chat.archived && !chat.muted && !chat.community).count(),
+            unread: app.fresh.clone(),
+            waits: app.reminders.iter().any(|r| !r.told),
         }).collect();
         let settings = self.app().settings.clone();
         for app in &mut self.apps {
-            if app.faces != faces {
-                app.faces.clone_from(&faces);
+            app.faces.clone_from(&faces);
+            if faces.len() < 2 && app.tab == Tab::Inbox {
+                app.tab = Tab::Chats;
             }
             if app.settings != settings {
                 app.settings.clone_from(&settings);
@@ -120,14 +135,30 @@ impl Shell {
         enter(self.app().id);
     }
 
+    /// Announces reminders that are due, and ends focus mode in time.
+    fn beat(&mut self, now: i64) {
+        for app in &mut self.apps {
+            app.remind(now);
+        }
+        let shown = &mut self.apps[self.shown];
+        if shown.settings.focus > 0 && shown.settings.focus <= now {
+            shown.settings.focus = 0;
+            shown.save_settings();
+            let missed: u32 = self.apps.iter().flat_map(|app| &app.held).map(|held| held.count).sum();
+            if missed > 0 {
+                tray::notify("Focus mode is over", &format!("You missed {missed} messages. Open Waless to see from whom."), None);
+            }
+        }
+    }
+
     fn show(&mut self, to: u32) -> Task<Msg> {
         let Some(next) = self.find(to).filter(|next| *next != self.shown) else { return Task::none() };
         let old = &mut self.apps[self.shown];
-        let (focused, told) = (std::mem::take(&mut old.focused), old.told);
+        let (focused, told, mini) = (std::mem::take(&mut old.focused), old.told, old.mini.take());
         old.hide();
         self.shown = next;
         let app = &mut self.apps[next];
-        (app.focused, app.told) = (focused, told);
+        (app.focused, app.told, app.mini) = (focused, told, mini);
         enter(app.id);
         app.reload();
         to_end().map(|msg| (SHOWN, msg))
@@ -190,7 +221,8 @@ impl App {
     fn hide(&mut self) {
         (self.page, self.viewer, self.viewing, self.story) = (None, None, None, None);
         (self.menu, self.actions, self.panel, self.adding) = (None::<menu::Menu>, None, None, None);
-        self.news = false;
+        (self.news, self.focus_page, self.stats) = (false, false, None);
+        self.files = Default::default();
         self.search.clear();
         self.contacts.clear();
         self.filter = Filter::All;
@@ -240,7 +272,7 @@ mod tests {
         let _ = update(&mut shell, (0, Inner::Wa(Update::Unsent { chat: "1@s.whatsapp.net".into(), text: "old".into(), files: Vec::new(), about: None })));
         assert_eq!((shell.app().draft.as_str(), settings::account()), ("", 1));
         // A notification opens its own account.
-        let _ = update(&mut shell, (SHOWN, Inner::Tray(tray::Event::Open(Some((0, "1@s.whatsapp.net".into()))))));
+        let _ = update(&mut shell, (SHOWN, Inner::Tray(tray::Event::Open(Some((0, "1@s.whatsapp.net".into(), None))))));
         assert_eq!((shell.app().id, shell.app().draft.as_str()), (0, "old secret"));
         // A linked account cannot be removed, and logging one out leaves the other alone.
         let _ = update(&mut shell, (SHOWN, Inner::RemoveAccount));
