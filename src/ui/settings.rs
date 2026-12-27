@@ -57,6 +57,13 @@ pub enum Msg {
     LogOut,
 }
 
+impl Msg {
+    /// Changes the colors all accounts share.
+    pub fn recolors(&self) -> bool {
+        matches!(self, Self::Use(_) | Self::Channel(..) | Self::Pick(_) | Self::Hex(_) | Self::Reset)
+    }
+}
+
 impl Page {
     pub fn new(settings: &Settings) -> Self {
         Self { role: 3, hex: settings.theme.colors[3].into(), name: String::new(), reply: Default::default(), reply_notice: "", notice: String::new(), confirm: false }
@@ -224,7 +231,7 @@ impl Page {
         }
 
         let choice = |name: String, theme: Option<String>| super::pill(name, look == theme.as_deref(), c, Msg::AccountTheme(theme));
-        account = account.push(text("Colors of this account, to tell it from the others:").size(13)).push(
+        account = account.push(text("Theme of this account only, to tell it from the others. Choosing colors at the top turns it off:").size(13)).push(
             row(std::iter::once(choice("Same as above".into(), None)).chain(s.themes().map(|t| choice(t.name.clone(), Some(t.name))))).spacing(6).wrap(),
         );
         if !demo() {

@@ -11,7 +11,9 @@ use crate::theme::Colors;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Written anew for every version.
-const NEWS: [(char, &str, &str); 4] = [
+const NEWS: [(char, &str, &str); 6] = [
+    (icon::THEME, "Themes change right away", "A theme you choose in Settings now always shows, also when the account had a theme of its own."),
+    (icon::KEYS, "Quick replies fixed", "Type / and keep typing: the message box no longer loses the cursor when the list of saved texts appears."),
     (icon::COPY, "Select text", "Drag over a message to select a part of it, or double-click a word. Ctrl+C copies it."),
     (icon::GLOBE, "Open links", "A click on a web address in a message opens it in your browser."),
     (icon::INFO, "Clearer message info", "Who has read a message and who only got it are now two lists, with photos and times."),

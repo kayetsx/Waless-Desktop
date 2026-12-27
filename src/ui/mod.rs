@@ -1146,6 +1146,11 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 let done = app.store.set_theme("", theme.as_deref());
                 app.stored(done);
             }
+            // The last choice wins: a theme of this account would hide the colors chosen now.
+            if app.look.is_some() && msg.recolors() {
+                let done = app.store.set_theme("", None);
+                app.stored(done);
+            }
             if matches!(msg, settings::Msg::Stats) {
                 return update(app, Msg::Stats(true));
             }
@@ -1982,36 +1987,38 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     if app.messages.is_empty() {
         lines = lines.push(container(text(if app.catching { "Nothing here mentions you, and there are no links, files or polls." } else { "No messages yet." }).color(c.text.scale_alpha(0.75))).center_x(Fill).padding(24));
     }
-    let mut body = column![container(header).padding(10).width(Fill).style(fill(c.panel, 0.0))].width(Fill);
+    // Bars come and go in columns of their own: a widget whose place changes forgets its cursor and scroll position.
+    let mut above = column![container(header).padding(10).width(Fill).style(fill(c.panel, 0.0))].width(Fill);
     if let Some(note) = &app.noting {
         let edit = text_input("Only you can see this note", note).id("note").on_input(|n| Msg::Noting(Some(n))).on_submit(Msg::SaveNote).style(field(c, 8.0)).size(14).padding(8);
-        body = body.push(container(row![icon::icon(icon::NOTE, 14.0), edit, labeled(icon::SAVE, "Save", true, c, Msg::SaveNote)].spacing(12).align_y(Center)).padding([6, 14]).style(fill(c.panel, 0.0)));
+        above = above.push(container(row![icon::icon(icon::NOTE, 14.0), edit, labeled(icon::SAVE, "Save", true, c, Msg::SaveNote)].spacing(12).align_y(Center)).padding([6, 14]).style(fill(c.panel, 0.0)));
     } else if !app.note.is_empty() {
         let line = container(row![icon::icon(icon::NOTE, 14.0).color(c.accent), text(&app.note).size(13).width(Fill)].spacing(12).align_y(Center)).padding([6, 14]);
-        body = body.push(container(veil(app.settings.blur, c.text, mouse_area(line).on_press(Msg::Noting(None)))).width(Fill).style(fill(c.panel, 0.0)));
+        above = above.push(container(veil(app.settings.blur, c.text, mouse_area(line).on_press(Msg::Noting(None)))).width(Fill).style(fill(c.panel, 0.0)));
     }
     if let Some(m) = &app.pinned {
-        body = body.push(veil(app.settings.blur, c.text, actions::pinned(m, c)));
+        above = above.push(veil(app.settings.blur, c.text, actions::pinned(m, c)));
     }
     if app.at.is_some() {
         let bar = row![one_line("These are older messages.", 13.0), labeled(icon::DOWN, "Go to the newest", true, c, Msg::Newest)].spacing(8).align_y(Center);
-        body = body.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
+        above = above.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
     }
     if app.missed.contains_key(&chat.jid) {
         let words = if app.catching { "Mentions, answers to you, links, files, polls and popular messages" } else { "You missed a lot here." };
         let show = if app.catching { labeled(icon::CHATS, "Show all", false, c, Msg::Catching(false)) } else { labeled(icon::CATCH_UP, "Only what matters", true, c, Msg::Catching(true)) };
         let bar = row![one_line(words, 13.0), show, labeled(icon::CLOSE, "Done", false, c, Msg::Caught)].spacing(8).align_y(Center);
-        body = body.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
+        above = above.push(container(bar).padding([6, 14]).style(fill(c.panel, 0.0)));
     }
     // A click beside the messages goes on writing.
     let talk = mouse_area(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill))).on_press(Msg::Write);
-    body = body.push(stack![talk].push(app.adding.as_ref().map(|page| attach::view(page, c))));
+    let talk = stack![talk].push(app.adding.as_ref().map(|page| attach::view(page, c)));
+    let mut below = column![];
     // The list, where it usually stands, is not on screen now.
     if narrow && !app.notice.is_empty() {
-        body = body.push(container(text(&app.notice).size(13)).padding([6, 14]).width(Fill).style(fill(c.panel, 0.0)));
+        below = below.push(container(text(&app.notice).size(13)).padding([6, 14]).width(Fill).style(fill(c.panel, 0.0)));
     }
     if let Some(m) = &app.replying {
-        body = body.push(veil(app.settings.blur, c.text, actions::replying(m, c)));
+        below = below.push(veil(app.settings.blur, c.text, actions::replying(m, c)));
     }
     if !app.attached.is_empty() {
         let files = app.attached.iter().enumerate().map(|(i, (file, preview))| {
@@ -2027,23 +2034,21 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
             }
             face.push(icon_button(icon::CLOSE, "Remove", false, c, Position::Top, Msg::Detach(i))).into()
         });
-        body = body.push(container(row(files).spacing(14).wrap()).padding([8, 14]).width(Fill).style(fill(c.panel, 0.0)));
+        below = below.push(container(row(files).spacing(14).wrap()).padding([8, 14]).width(Fill).style(fill(c.panel, 0.0)));
     }
     if let Some(panel) = &app.panel {
-        body = body.push(stickers::view(app, panel, c));
+        below = below.push(stickers::view(app, panel, c));
     }
-    body = body.push(focus::replies_view(app, c));
-    body.push(
-        container(container(row![
-            flat(icon::PLUS, "Attach", app.adding.is_some(), c, Msg::Adding(attach::Msg::Toggle)),
-            flat(icon::STICKER, "Stickers and emoji", app.panel.is_some(), c, Msg::Panel(stickers::Msg::Toggle)),
-            text_input(if app.attached.is_empty() { "Type a message" } else { "Add a caption" }, &app.draft).id("draft").on_input(Msg::Draft).on_submit(Msg::Send).style(bare(c)).size(15).padding([10, 8]),
-            icon_button(icon::SEND, "Send", true, c, Position::Top, Msg::Send),
-        ].spacing(2).align_y(Center)).padding(5).style(fill(c.background, 14.0)))
+    below = below.push(focus::replies_view(app, c));
+    let write = container(container(row![
+        flat(icon::PLUS, "Attach", app.adding.is_some(), c, Msg::Adding(attach::Msg::Toggle)),
+        flat(icon::STICKER, "Stickers and emoji", app.panel.is_some(), c, Msg::Panel(stickers::Msg::Toggle)),
+        text_input(if app.attached.is_empty() { "Type a message" } else { "Add a caption" }, &app.draft).id("draft").on_input(Msg::Draft).on_submit(Msg::Send).style(bare(c)).size(15).padding([10, 8]),
+        icon_button(icon::SEND, "Send", true, c, Position::Top, Msg::Send),
+    ].spacing(2).align_y(Center)).padding(5).style(fill(c.background, 14.0)))
         .padding([8, 14])
-        .style(fill(c.panel, 0.0)),
-    )
-    .into()
+        .style(fill(c.panel, 0.0));
+    column![above, talk, below, write].width(Fill).into()
 }
 
 /// A sticker, or an empty space of the same size while it loads.
@@ -2323,6 +2328,41 @@ mod tests {
         let (key, text) = if name == "Esc" { (keyboard::Key::Named(Named::Escape), None) } else { (keyboard::Key::Character(name.into()), Some(name.into())) };
         let physical_key = Physical::Unidentified(NativeCode::Unidentified);
         iced::Event::Keyboard(keyboard::Event::KeyPressed { modified_key: key.clone(), key, physical_key, location: Location::Standard, modifiers, text, repeat: false })
+    }
+
+    #[test]
+    fn a_theme_chosen_in_settings_always_shows() {
+        let (_, mut app) = window("theme");
+        let [light, .., forest] = &theme::presets()[..] else { panic!() };
+        let _ = update(&mut app, Msg::ShowSettings);
+        for choice in [settings::Msg::Use(light.clone()), settings::Msg::Pick(theme::Hex(0x123456)), settings::Msg::Channel(0, 9), settings::Msg::Hex("#654321".into()), settings::Msg::Reset] {
+            let _ = update(&mut app, Msg::Settings(settings::Msg::AccountTheme(Some(forest.name.clone()))));
+            assert_eq!(app.colors().background, forest.colors().background);
+            let _ = update(&mut app, Msg::Settings(settings::Msg::Blur(false)));
+            assert!(app.look.is_some(), "other settings leave it alone");
+            let _ = update(&mut app, Msg::Settings(choice));
+            assert_eq!((app.colors().background, app.colors().accent), (app.settings.theme.colors().background, app.settings.theme.colors().accent));
+            assert_eq!(app.store.extras("").1, None);
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_when_bars_appear() {
+        use iced::{Event, Point, mouse};
+        let (mut hand, mut app) = window("typing");
+        app.settings.replies = vec![("ab".into(), "test".into())];
+        let _ = update(&mut app, Msg::Goto("101@s.whatsapp.net".into(), None));
+        let input = Point::new(900.0, 868.0);
+        hand.act(&mut app, input, &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        for name in ["/", "a", "x"] {
+            hand.act(&mut app, input, &[key(name, keyboard::Modifiers::empty())]);
+        }
+        assert_eq!(app.draft, "/ax", "the list of saved texts came and went");
+        app.note = "A note above".into();
+        app.replying = app.messages.first().cloned();
+        hand.act(&mut app, input, &[]);
+        hand.act(&mut app, input, &[key("y", keyboard::Modifiers::empty())]);
+        assert_eq!(app.draft, "/axy");
     }
 
     #[test]
