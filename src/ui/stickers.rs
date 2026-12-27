@@ -6,7 +6,7 @@ use iced::{Center, Element, Fill, Size, Task};
 
 use super::icon::{self, icon_button};
 use super::smooth::smooth;
-use super::{App, fill, note, picture, pill, row_style, to_end};
+use super::{App, fill, note, picture, pill, row_style, to_end, write};
 use crate::giphy::{self, Gif};
 use crate::media::Pic;
 use crate::settings::data_dir;
@@ -69,7 +69,8 @@ pub enum Msg {
     Insert(&'static str),
     Send(String),
     Create,
-    Created(Option<std::path::PathBuf>),
+    /// The chat it was made for, and the picture.
+    Created(String, Option<std::path::PathBuf>),
 }
 
 /// Opens the panel at one face, or closes it when that face is already open.
@@ -126,7 +127,10 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
         }
         (Msg::Tab(tab), Some(panel)) => panel.tab = tab,
         (Msg::Search(words), Some(panel)) => panel.search = words,
-        (Msg::Insert(emoji), _) => app.draft.push_str(emoji),
+        (Msg::Insert(emoji), _) => {
+            app.draft.push_str(emoji);
+            return write();
+        }
         (Msg::Send(hash), _) => {
             if let Some(chat) = app.open.as_ref().map(|c| c.jid.clone())
                 && app.order(Order::Sticker { chat, hash })
@@ -136,15 +140,15 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
             }
         }
         (Msg::Create, _) => {
+            let Some(chat) = app.open.as_ref().map(|c| c.jid.clone()) else { return Task::none() };
             // The picker blocks, so it gets a thread of its own.
             let (tx, rx) = futures::channel::oneshot::channel();
-            std::thread::spawn(move || tx.send(tray::pick_photo(false)));
-            return Task::perform(rx, |file| super::Msg::Panel(Msg::Created(file.ok().flatten())));
+            std::thread::spawn(move || tx.send(tray::pick(tray::PHOTO)));
+            return Task::perform(rx, move |file| super::Msg::Panel(Msg::Created(chat.clone(), file.ok().flatten())));
         }
-        (Msg::Created(Some(file)), Some(_)) => {
-            if let Some(chat) = app.open.as_ref().map(|c| c.jid.clone())
-                && app.order(Order::NewSticker { chat, file })
-            {
+        (Msg::Created(chat, Some(file)), _) => {
+            let here = app.open.as_ref().is_some_and(|open| open.jid == chat);
+            if app.ask(Order::NewSticker { chat, file }) && here {
                 app.panel = None;
                 return to_end();
             }

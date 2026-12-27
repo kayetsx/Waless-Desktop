@@ -137,7 +137,17 @@ fn open(bytes: &[u8]) -> Option<image::DynamicImage> {
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(200 << 20);
     reader.limits(limits);
-    reader.decode().ok()
+    let mut decoder = reader.into_decoder().ok()?;
+    if image::ImageDecoder::total_bytes(&decoder) > 200 << 20 {
+        return None;
+    }
+    // Phones store the turn beside the pixels.
+    let turn = image::ImageDecoder::orientation(&mut decoder);
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Ok(turn) = turn {
+        picture.apply_orientation(turn);
+    }
+    Some(picture)
 }
 
 /// Rounds the corners. They are part of the picture because the CPU renderer cannot round.
@@ -196,9 +206,52 @@ pub fn from_clipboard(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A file to send. A `plain` one goes as a document, whatever is in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct File {
+    pub path: PathBuf,
+    pub plain: bool,
+}
+
+fn file_ending(file: &std::path::Path) -> String {
+    file.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
+}
+
+/// Sound that phones play.
+pub fn is_audio(file: &std::path::Path) -> bool {
+    file_type(file).starts_with("audio/")
+}
+
+/// What kind of file this is, in the words phones use to choose the app that opens it.
+pub fn file_type(file: &std::path::Path) -> &'static str {
+    match file_ending(file).as_str() {
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "amr" => "audio/amr",
+        "ogg" | "opus" => "audio/ogg; codecs=opus",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Videos that phones play without changing them first.
 pub fn is_video(file: &std::path::Path) -> bool {
-    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+    file_ending(file) == "mp4"
 }
 
 /// A photo ready to send. Encoding it again also leaves out hidden data such as the location.
@@ -211,12 +264,6 @@ pub struct Photo {
 
 pub fn prepare(bytes: &[u8]) -> Option<Photo> {
     let mut picture = open(bytes)?;
-    // Phones store the turn beside the pixels, and it would be lost with the hidden data.
-    if let Ok(mut decoder) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder()
-        && let Ok(turn) = image::ImageDecoder::orientation(&mut decoder)
-    {
-        picture.apply_orientation(turn);
-    }
     if picture.width() > 1600 || picture.height() > 1600 {
         picture = picture.resize(1600, 1600, image::imageops::FilterType::Triangle);
     }
@@ -293,6 +340,15 @@ mod tests {
         // Windows opens this one by its ending, so the sender must not choose it.
         let video = Pic::Video { chat: "a".into(), id: "x.exe".into() };
         assert_eq!(video.path().file_name().unwrap(), "a-x_exe.mp4");
+    }
+
+    #[test]
+    fn files_are_known_by_their_ending() {
+        let kind = |name: &str| (file_type(name.as_ref()), is_audio(name.as_ref()), is_video(name.as_ref()));
+        assert_eq!(kind("a.PDF"), ("application/pdf", false, false));
+        assert_eq!(kind("a.b.Mp3"), ("audio/mpeg", true, false));
+        assert_eq!(kind("a.MP4"), ("video/mp4", false, true));
+        assert_eq!(kind("a"), ("application/octet-stream", false, false));
     }
 
     #[test]

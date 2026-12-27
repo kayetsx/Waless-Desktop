@@ -19,7 +19,7 @@ use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 
 use crate::giphy::{self, Gif};
-use crate::media::Pic;
+use crate::media::{File, Pic};
 use crate::settings::data_dir;
 use crate::store::{self, Kind, Message, NameSource, Reaction, Store};
 
@@ -42,6 +42,8 @@ pub enum Update {
     Posted(Result<(), String>),
     /// Everyone I blocked.
     Blocked(Vec<String>),
+    /// These were not sent, so they go back to the message box.
+    Unsent { chat: String, text: String, files: Vec<File>, about: Option<String> },
     /// Something I asked for did not work; the text says why.
     Notice(String),
     /// This person or group has a new profile photo, or none any more.
@@ -87,8 +89,11 @@ pub enum Order {
     Clear { chat: String, delete: bool },
     /// Send a sticker from my collection.
     Sticker { chat: String, hash: String },
-    /// Send photos and MP4 videos.
-    Files { chat: String, files: Vec<PathBuf>, text: String, about: Option<String> },
+    /// Send photos, videos, sound and documents.
+    Files { chat: String, files: Vec<File>, text: String, about: Option<String> },
+    /// Send someone's number.
+    Contact { chat: String, name: String, jid: String },
+    Poll { chat: String, question: String, answers: Vec<String>, many: bool },
     /// Send a GIF from GIPHY.
     Gif { chat: String, gif: Gif },
     /// Make a sticker from a picture file and send it.
@@ -194,6 +199,8 @@ fn linked_as() -> DevicePropsOverride {
 async fn run(updates: UnboundedSender<Update>, mut orders: UnboundedReceiver<Order>) -> Result<(), Problem> {
     let store = Store::open(&data_dir())?;
     store.fail_unsent()?;
+    // Nobody can see a status after a day.
+    empty(&store, store::STATUS, false, now() - 86_400)?;
     let (stop, mut stopped) = unbounded();
     let (pictures, wanted) = unbounded();
     let shared = Arc::new(Shared { store: Mutex::new(store), updates, stop, pictures, changed: AtomicBool::new(false) });
@@ -264,7 +271,13 @@ async fn run(updates: UnboundedSender<Update>, mut orders: UnboundedReceiver<Ord
         drop(client);
         // The keys are useless once unlinked, and a new link needs a clean start.
         for file in session_files() {
-            let _ = std::fs::remove_file(file);
+            // The library may need a moment to let go of them.
+            for _ in 0..20 {
+                if std::fs::remove_file(&file).is_ok() || !file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
     if let Some(end) = end {
@@ -276,46 +289,23 @@ async fn run(updates: UnboundedSender<Update>, mut orders: UnboundedReceiver<Ord
 fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
     let (shared, client) = (shared.clone(), client.clone());
     match order {
+        Order::Send { chat, text, about: None } => {
+            queue(shared, client, chat, new_id(), None, wa::Message::text(text));
+        }
         Order::Send { chat, text, about: Some(about) } => {
             tokio::spawn(async move {
-                let Some((sender, mine)) = shared.read(|s| s.writer(&chat, &about)) else {
-                    return shared.tell(Update::Notice("The message you answered is gone, so nothing was sent.".into()));
+                let Some((who, original, words)) = quoted(&shared, &client, &chat, &about).await else {
+                    shared.tell(Update::Unsent { chat, text, files: Vec::new(), about: None });
+                    return shared.tell(Update::Notice(GONE.into()));
                 };
-                let Ok(jid) = chat.parse::<Jid>() else { return };
-                let (words, original) = shared.read(|s| kept(s, &chat, &about));
-                let who = author(&client, &jid, &sender, mine).await.map_or(sender, |who| who.to_string());
-                let message = answer(&who, &about, *original.prepare_for_quote(), &text, None);
-                let id = new_id();
-                let row = Message {
-                    id: id.clone(),
-                    mine: true,
-                    text,
-                    quote: Some(words.trim_end_matches(store::AWAY).chars().take(160).collect()),
-                    time: now(),
-                    status: store::SENDING,
-                    media: Some(message.encode_to_vec()),
-                    ..Default::default()
-                };
-                if shared.change(|s| s.add(&chat, &row, false)).is_some() {
-                    deliver(shared, client, chat, id, message).await;
-                }
+                let message = answer(&who, &about, original, &text, None);
+                queue(shared, client, chat, new_id(), Some(words), message);
             });
         }
-        Order::Forward { chat, id: from, to } => {
-            let (text, original) = shared.read(|s| kept(s, &chat, &from));
-            let message = original.prepare_for_forward();
-            let id = new_id();
-            let kind = picture(&message).0;
-            let row = Message { id: id.clone(), mine: true, text, time: now(), status: store::SENDING, kind, media: Some(message.encode_to_vec()), ..Default::default() };
-            if !row.text.is_empty() && shared.change(|s| s.add(&to, &row, false)).is_some() {
-                tokio::spawn(deliver(shared, client, to, id, message));
-            }
-        }
-        Order::Send { chat, text, about: None } => {
-            let id = new_id();
-            let message = Message { id: id.clone(), mine: true, text: text.clone(), time: now(), status: store::SENDING, ..Default::default() };
-            if shared.change(|s| s.add(&chat, &message, false)).is_some() {
-                tokio::spawn(deliver(shared, client, chat, id, wa::Message::text(text)));
+        Order::Forward { chat, id, to } => {
+            let (text, original) = shared.read(|s| kept(s, &chat, &id));
+            if !text.is_empty() {
+                queue(shared, client, to, new_id(), None, original.prepare_for_forward());
             }
         }
         Order::Retry { chat, id } => {
@@ -329,18 +319,9 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
             }
         }
         Order::Read(chat) => {
-            let marked = shared.read(|s| s.marked(&chat));
-            let Some(messages) = shared.change(|s| s.read(&chat)) else { return };
-            tokio::spawn(async move {
-                let Ok(jid) = chat.parse::<Jid>() else { return };
-                for (sender, id) in messages {
-                    let sender = sender.parse::<Jid>().ok().filter(|_| jid.is_group());
-                    let _ = client.mark_as_read(&jid, sender.as_ref(), &[&id]).await;
-                }
-                if marked {
-                    let _ = client.chat_actions().mark_chat_as_read(&jid, true, None).await;
-                }
-            });
+            if shared.change(|s| s.together(|s| s.read(&chat))).is_some() {
+                tokio::spawn(async move { tell_read(&shared, &client, Some(&chat)).await });
+            }
         }
         Order::Sticker { chat, hash } => {
             let Some(original) = shared.read(|s| s.sticker(&hash)).and_then(|m| wa::Message::decode_from_slice(&m).ok()) else { return };
@@ -350,7 +331,7 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
             if let Some(sticker) = message.sticker_message.as_option_mut() {
                 sticker.context_info = Default::default();
             }
-            send_sticker(shared, client, chat, new_id(), message);
+            queue(shared, client, chat, new_id(), None, message);
         }
         Order::Files { chat, files, text, about } => {
             tokio::spawn(async move {
@@ -358,6 +339,12 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
                 let sent = send_files(&shared, &client, chat, files, text, about).await;
                 shared.tell(Update::Notice(sent.err().unwrap_or_default().into()));
             });
+        }
+        Order::Contact { chat, name, jid } => {
+            queue(shared, client, chat, new_id(), None, contact_card(&name, &jid));
+        }
+        Order::Poll { chat, question, answers, many } => {
+            queue(shared, client, chat, new_id(), None, poll(question, answers, many));
         }
         Order::Gif { chat, gif } => {
             tokio::spawn(async move {
@@ -424,23 +411,10 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
             let _ = shared.pictures.unbounded_send(pic);
         }
         Order::Reply { to, id: about, text } => {
-            let Some((words, media)) = shared.change(|s| Ok((s.text(store::STATUS, &about)?, s.media(store::STATUS, &about)))) else { return };
+            let (words, media) = shared.read(|s| (s.text(store::STATUS, &about).unwrap_or_default(), s.media(store::STATUS, &about)));
             let original = media.and_then(|m| wa::Message::decode_from_slice(&m).ok()).unwrap_or_else(|| wa::Message::text(words.clone()));
             let message = answer(&to, &about, original, &text, Some(store::STATUS));
-            let id = new_id();
-            let row = Message {
-                id: id.clone(),
-                mine: true,
-                text,
-                quote: Some(words),
-                time: now(),
-                status: store::SENDING,
-                media: Some(message.encode_to_vec()),
-                ..Default::default()
-            };
-            if shared.change(|s| s.add(&to, &row, false)).is_some() {
-                tokio::spawn(deliver(shared, client, to, id, message));
-            }
+            queue(shared, client, to, new_id(), Some(words), message);
         }
         Order::Seen(jid) => {
             shared.change(|s| s.see_status(&jid));
@@ -541,10 +515,7 @@ async fn manage(shared: &Arc<Shared>, client: &Client, order: Order) -> Result<(
                 let options = ClearChatOptions::default().with_starred_messages(StarredMessages::Keep).with_media(MediaDeletion::Keep);
                 actions.clear_chat_with_options(&jid, options, range).await?;
             }
-            for id in shared.read(|s| s.pictured(&chat))? {
-                forget_files(&chat, &id);
-            }
-            shared.change(|s| s.together(|s| s.clear(&chat, delete)));
+            shared.change(|s| empty(s, &chat, delete, newest.map_or(0, |m| m.time)));
         }
         Order::Message { chat, id, act } => {
             let jid = chat.parse::<Jid>()?;
@@ -572,7 +543,7 @@ async fn manage(shared: &Arc<Shared>, client: &Client, order: Order) -> Result<(
                 Act::Delete { everyone: true, .. } => {
                     client.revoke_message(&target).await?;
                     forget_files(&chat, &id);
-                    shared.change(|s| s.together(|s| s.revoke(&chat, &id, true, "")));
+                    shared.change(|s| s.together(|s| s.revoke(&chat, &id, true, "", false)));
                 }
                 Act::Delete { everyone: false, time } => {
                     actions.delete_message_for_me(&target, false, Some(time)).await?;
@@ -595,9 +566,50 @@ async fn blocked(shared: &Shared, client: &Client) {
     shared.tell(Update::Blocked(people));
 }
 
+/// Removes a chat's messages up to a time, with their files.
+fn empty(store: &Store, chat: &str, delete: bool, upto: i64) -> rusqlite::Result<()> {
+    for id in store.pictured(chat, upto)? {
+        forget_files(chat, &id);
+    }
+    store.together(|s| s.clear(chat, delete, upto))
+}
+
+/// Read receipts to send together: one chat, one sender in a group, and their messages.
+fn receipts(owed: Vec<(String, String, String)>) -> Vec<(String, String, Vec<String>)> {
+    let mut all: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (chat, sender, id) in owed {
+        // In a direct chat there is only one sender, under one or another id.
+        let sender = if chat.ends_with("@g.us") { sender } else { String::new() };
+        match all.iter_mut().find(|(c, s, ids)| *c == chat && *s == sender && ids[0].is_empty() == id.is_empty()) {
+            Some((_, _, ids)) => ids.push(id),
+            None => all.push((chat, sender, vec![id])),
+        }
+    }
+    all
+}
+
+/// Tells WhatsApp what I have read. What does not go through stays noted for the next connection.
+async fn tell_read(shared: &Shared, client: &Client, chat: Option<&str>) {
+    for (chat, sender, ids) in receipts(shared.read(|s| s.owed(chat)).unwrap_or_default()) {
+        let Ok(jid) = chat.parse::<Jid>() else { continue };
+        let sent = if ids[0].is_empty() {
+            client.chat_actions().mark_chat_as_read(&jid, true, None).await.is_ok()
+        } else {
+            let list: Vec<&str> = ids.iter().map(String::as_str).collect();
+            client.mark_as_read(&jid, sender.parse::<Jid>().ok().as_ref(), &list).await.is_ok()
+        };
+        if !sent {
+            return;
+        }
+        let _ = shared.read(|s| s.told(&chat, &ids));
+    }
+}
+
 /// Downloads one picture to disk. Failures are not remembered, so it is tried again later.
 async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
-    let bytes: Result<Option<Vec<u8>>, Problem> = async {
+    // Only a few are fetched at once, so one that hangs must not keep its place.
+    let limit = if matches!(pic, Pic::Video { .. } | Pic::Loop { .. }) { 1800 } else { 90 };
+    let bytes: Result<Option<Vec<u8>>, Problem> = tokio::time::timeout(Duration::from_secs(limit), async {
         match &pic {
             Pic::Avatar(jid) => {
                 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
@@ -605,7 +617,7 @@ async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
                 let target = if jid.is_group() { ProfilePictureTarget::Group(&jid) } else { ProfilePictureTarget::Contact(&jid) };
                 let found = client.pictures().lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview)).await?.into_found();
                 let Some(found) = found else { return Ok(Some(Vec::new())) };
-                tokio::task::spawn_blocking(move || Ok(Some(ureq::get(&found.url).call()?.body_mut().read_to_vec()?))).await?
+                tokio::task::spawn_blocking(move || Ok(Some(giphy::get(&found.url).call()?.body_mut().read_to_vec()?))).await?
             }
             Pic::Sticker(hash) => {
                 let stored = shared.read(|s| s.sticker(hash)).ok_or("no such sticker")?;
@@ -658,8 +670,9 @@ async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
                 return Ok(None);
             }
         }
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|late| Err(late.into()));
     if let Ok(Some(bytes)) = bytes {
         let _ = pic.store(&bytes);
     }
@@ -767,21 +780,39 @@ fn sticker_file(
     message.encode_to_vec()
 }
 
-fn send_sticker(shared: Arc<Shared>, client: Arc<Client>, chat: String, id: String, message: wa::Message) {
+/// Keeps a message of mine and starts sending it. The handle ends when it was sent, or failed.
+fn queue(shared: Arc<Shared>, client: Arc<Client>, chat: String, id: String, quote: Option<String>, message: wa::Message) -> Option<tokio::task::JoinHandle<()>> {
+    let kind = picture(&message).0;
     let media = message.encode_to_vec();
     let row = Message {
         id: id.clone(),
+        sender: if chat == store::STATUS { chat.clone() } else { String::new() },
         mine: true,
-        text: "Sticker".into(),
+        text: describe(&message).unwrap_or_default(),
+        quote,
         time: now(),
         status: store::SENDING,
-        kind: Kind::Sticker,
+        kind,
         media: Some(media.clone()),
         ..Default::default()
     };
-    if shared.change(|s| s.add(&chat, &row, false).and_then(|_| keep_sticker(s, &media, row.time))).is_some() {
-        tokio::spawn(deliver(shared, client, chat, id, message));
-    }
+    shared.change(|s| {
+        if kind == Kind::Sticker {
+            keep_sticker(s, &media, row.time)?;
+        }
+        s.add(&chat, &row, false)
+    })?;
+    Some(tokio::spawn(deliver(shared, client, chat, id, message)))
+}
+
+const GONE: &str = "The message you answered is gone. Send again to send it without the answer.";
+
+/// What a reply needs from the message it answers: who wrote it, the message, and the words to show.
+async fn quoted(shared: &Shared, client: &Client, chat: &str, about: &str) -> Option<(String, wa::Message, String)> {
+    let (sender, mine) = shared.read(|s| s.writer(chat, about))?;
+    let (words, original) = shared.read(|s| kept(s, chat, about));
+    let who = author(client, &chat.parse().ok()?, &sender, mine).await.map_or(sender, |who| who.to_string());
+    Some((who, *original.prepare_for_quote(), words.trim_end_matches(store::AWAY).chars().take(160).collect()))
 }
 
 async fn new_sticker(shared: &Arc<Shared>, client: &Arc<Client>, chat: String, file: PathBuf) -> Result<(), &'static str> {
@@ -802,7 +833,7 @@ async fn new_sticker(shared: &Arc<Shared>, client: &Arc<Client>, chat: String, f
     sticker.media_key_timestamp = Some(upload.media_key_timestamp);
     sticker.mimetype = Some("image/webp".into());
     (sticker.width, sticker.height) = (Some(512), Some(512));
-    send_sticker(shared.clone(), client.clone(), chat, id, message);
+    queue(shared.clone(), client.clone(), chat, id, None, message);
     Ok(())
 }
 
@@ -825,11 +856,7 @@ async fn send_gif(shared: &Arc<Shared>, client: &Arc<Client>, chat: String, gif:
         (video.width, video.height) = (Some(gif.width), Some(gif.height));
         video.gif_attribution = Some(wa::message::video_message::Attribution::GIPHY);
     }
-    let (kind, media) = picture(&message);
-    let row = Message { id: id.clone(), mine: true, text: describe(&message).unwrap_or_default(), time: now(), status: store::SENDING, kind, media, ..Default::default() };
-    if shared.change(|s| s.add(&chat, &row, false)).is_some() {
-        tokio::spawn(deliver(shared.clone(), client.clone(), chat, id, message));
-    }
+    queue(shared.clone(), client.clone(), chat, id, None, message);
     Ok(())
 }
 
@@ -873,6 +900,16 @@ async fn author(client: &Client, chat: &Jid, sender: &str, mine: bool) -> Option
         return format!("{}@lid", known.lid).parse().ok();
     }
     Some(who)
+}
+
+async fn is_admin(client: &Client, group: &Jid, who: &str) -> bool {
+    let Ok(group) = client.groups().fetch_metadata(group).await else { return false };
+    for one in group.participants.iter().filter(|p| p.is_admin()) {
+        if person(client, &one.jid).await == who || one.phone_number.as_ref().is_some_and(|number| number.to_non_ad().to_string() == who) {
+            return true;
+        }
+    }
+    false
 }
 
 fn forget_files(chat: &str, id: &str) {
@@ -993,17 +1030,80 @@ async fn photo_message(client: &Client, chat: &str, id: &str, file: PathBuf, tex
     Ok(message)
 }
 
+/// Reads a file that is sent as it is.
+fn whole(file: &std::path::Path) -> Result<Vec<u8>, &'static str> {
+    // shortcut: the whole file is in memory while it uploads, use upload_stream when bigger ones matter.
+    if std::fs::metadata(file).map_err(|_| "Could not read that file.")?.len() > 100 << 20 {
+        return Err("That file is larger than 100 MB.");
+    }
+    std::fs::read(file).map_err(|_| "Could not read that file.")
+}
+
+/// A document, or sound when it is not `plain`. Sound has no place for words, so they go before it.
+async fn file_message(client: &Client, file: PathBuf, plain: bool, text: String, about: Option<Box<wa::ContextInfo>>) -> Result<wa::Message, &'static str> {
+    let path = file.clone();
+    let got = tokio::task::spawn_blocking(move || Ok::<_, &'static str>((whole(&path)?, if plain { None } else { crate::video::seconds(&path) })));
+    let (bytes, seconds) = got.await.map_err(|_| "Could not read that file.")??;
+    let kind = if plain { MediaType::Document } else { MediaType::Audio };
+    let upload = client.upload(bytes, kind, Default::default()).await.map_err(|_| "Could not upload the file. Try again.")?;
+    let mimetype = Some(crate::media::file_type(&file).to_string());
+    if !plain {
+        let mut options = whatsapp_rust::media::AudioOptions::default();
+        (options.mimetype, options.duration_seconds, options.context_info) = (mimetype, seconds, about);
+        return Ok(whatsapp_rust::media::audio_message(upload, options));
+    }
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned());
+    let mut options = whatsapp_rust::media::DocumentOptions::default();
+    (options.mimetype, options.title, options.file_name, options.context_info) = (mimetype, name.clone(), name, about);
+    options.caption = Some(text).filter(|t| !t.is_empty());
+    Ok(whatsapp_rust::media::document_message(upload, options))
+}
+
+/// Someone's number, in the form address books read.
+fn contact_card(name: &str, jid: &str) -> wa::Message {
+    let number = jid.split('@').next().unwrap_or_default();
+    // Names are free text, and these signs mean something in a card.
+    let safe = name.replace('\\', "\\\\").replace(['\r', '\n'], " ").replace(';', "\\;").replace(',', "\\,");
+    let mut message = wa::Message::default();
+    let card = message.contact_message.get_or_insert_default();
+    card.display_name = Some(name.into());
+    card.vcard = Some(format!("BEGIN:VCARD\nVERSION:3.0\nN:;{safe};;;\nFN:{safe}\nTEL;type=CELL;waid={number}:+{number}\nEND:VCARD"));
+    message
+}
+
+fn poll(question: String, answers: Vec<String>, many: bool) -> wa::Message {
+    use wa::message::poll_creation_message::Option as Answer;
+    let mut poll = wa::message::PollCreationMessage::default();
+    poll.name = Some(question);
+    poll.selectable_options_count = Some(if many { answers.len() as u32 } else { 1 });
+    poll.options = answers
+        .into_iter()
+        .map(|name| {
+            let mut answer = Answer::default();
+            answer.option_name = Some(name);
+            answer
+        })
+        .collect();
+    poll.poll_content_type = Some(wa::message::PollContentType::TEXT);
+    let mut message = wa::Message::default();
+    // WhatsApp keeps the two kinds in different places.
+    if many {
+        *message.poll_creation_message.get_or_insert_default() = poll;
+    } else {
+        *message.poll_creation_message_v3.get_or_insert_default() = poll;
+    }
+    // Votes are locked with this.
+    message.message_context_info.get_or_insert_default().message_secret = Some(whatsapp_rust::wacore::reporting_token::generate_message_secret().to_vec());
+    message
+}
+
 /// The same for a video, which is sent as it is.
 async fn video_message(client: &Client, chat: &str, id: &str, file: PathBuf, text: String, about: Option<Box<wa::ContextInfo>>) -> Result<wa::Message, &'static str> {
-    // shortcut: the whole video is in memory while it uploads, use upload_stream when bigger ones matter.
-    if std::fs::metadata(&file).map_err(|_| "Could not read that video.")?.len() > 100 << 20 {
-        return Err("That video is larger than 100 MB.");
-    }
     let got = tokio::task::spawn_blocking(move || {
         let first = crate::video::frames(&file, 640, 1).pop().map(|(p, _)| p);
-        Some((std::fs::read(&file).ok()?, first, crate::video::seconds(&file)))
+        Ok::<_, &'static str>((whole(&file)?, first, crate::video::seconds(&file)))
     });
-    let (mp4, first, seconds) = got.await.ok().flatten().ok_or("Could not read that video.")?;
+    let (mp4, first, seconds) = got.await.map_err(|_| "Could not read that video.")??;
     let _ = Pic::Video { chat: chat.into(), id: id.into() }.store(&mp4);
     let upload = client.upload(mp4, MediaType::Video, Default::default()).await.map_err(|_| "Could not upload the video. Try again.")?;
     let mut options = whatsapp_rust::media::VideoOptions::default();
@@ -1021,31 +1121,40 @@ async fn video_message(client: &Client, chat: &str, id: &str, file: PathBuf, tex
 }
 
 /// Sends photos and videos one after another; the first carries the words and answers `about`.
-async fn send_files(shared: &Arc<Shared>, client: &Arc<Client>, chat: String, files: Vec<PathBuf>, text: String, about: Option<String>) -> Result<(), &'static str> {
-    let mut quote = None;
-    let mut context = None;
-    if let Some(about) = about {
-        let gone = "The message you answered is gone, so nothing was sent.";
-        let (sender, mine) = shared.read(|s| s.writer(&chat, &about)).ok_or(gone)?;
-        let (words, original) = shared.read(|s| kept(s, &chat, &about));
-        let jid = chat.parse::<Jid>().map_err(|_| gone)?;
-        let who = author(client, &jid, &sender, mine).await.map_or(sender, |who| who.to_string());
-        context = answer(&who, &about, *original.prepare_for_quote(), "", None).context_info().cloned().map(Box::new);
-        quote = Some(words.trim_end_matches(store::AWAY).chars().take(160).collect());
-    }
-    let mut text = Some(text);
-    for file in files {
-        let id = new_id();
-        let (text, context) = (text.take().unwrap_or_default(), context.take());
-        let message = if crate::media::is_video(&file) {
-            video_message(client, &chat, &id, file, text, context).await?
-        } else {
-            photo_message(client, &chat, &id, file, text, context).await?
+/// What was not sent goes back to the message box.
+async fn send_files(shared: &Arc<Shared>, client: &Arc<Client>, chat: String, mut files: Vec<File>, text: String, about: Option<String>) -> Result<(), &'static str> {
+    let (mut quote, mut context) = (None, None);
+    if let Some(about) = &about {
+        let Some((who, original, words)) = quoted(shared, client, &chat, about).await else {
+            shared.tell(Update::Unsent { chat, text, files, about: None });
+            return Err(GONE);
         };
-        let (kind, media) = picture(&message);
-        let row = Message { id: id.clone(), mine: true, text: describe(&message).unwrap_or_default(), quote: quote.take(), time: now(), status: store::SENDING, kind, media, ..Default::default() };
-        if shared.change(|s| s.add(&chat, &row, false)).is_some() {
-            deliver(shared.clone(), client.clone(), chat.clone(), id, message).await;
+        context = answer(&who, about, original, "", None).context_info().cloned().map(Box::new);
+        quote = Some(words);
+    }
+    for sent in 0..files.len() {
+        let id = new_id();
+        let File { path: file, plain } = files[sent].clone();
+        let words = if sent == 0 { text.clone() } else { String::new() };
+        let made = if plain || crate::media::is_audio(&file) {
+            file_message(client, file, plain, words, context.take()).await
+        } else if crate::media::is_video(&file) {
+            video_message(client, &chat, &id, file, words, context.take()).await
+        } else {
+            photo_message(client, &chat, &id, file, words, context.take()).await
+        };
+        match made {
+            Ok(message) => {
+                if let Some(done) = queue(shared.clone(), client.clone(), chat.clone(), id, quote.take(), message) {
+                    let _ = done.await;
+                }
+            }
+            Err(why) => {
+                forget_files(&chat, &id);
+                let (text, about) = if sent == 0 { (text, about) } else { Default::default() };
+                shared.tell(Update::Unsent { chat, text, files: files.split_off(sent), about });
+                return Err(why);
+            }
         }
     }
     Ok(())
@@ -1064,20 +1173,7 @@ async fn post(shared: &Arc<Shared>, client: &Arc<Client>, text: String, color: u
         words.text_argb = Some(0xffff_ffff);
         message
     };
-    let row = Message {
-        id: id.clone(),
-        sender: store::STATUS.into(),
-        mine: true,
-        text: describe(&message).unwrap_or_default(),
-        time: now(),
-        status: store::SENDING,
-        kind: picture(&message).0,
-        media: Some(message.encode_to_vec()),
-        ..Default::default()
-    };
-    if shared.change(|s| s.add(store::STATUS, &row, false)).is_some() {
-        tokio::spawn(deliver(shared.clone(), client.clone(), store::STATUS.into(), id, message));
-    }
+    queue(shared.clone(), client.clone(), store::STATUS.into(), id, None, message);
     Ok(())
 }
 
@@ -1110,6 +1206,10 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
         Event::PairingQrCode(qr) => shared.tell(Update::Qr(qr.code.clone())),
         Event::PairingQrCodesExhausted(_) => stop("The QR code expired. Ask for a new one."),
         Event::Connected(_) => {
+            if let Some(me) = client.pn() {
+                // Before anything of this account is stored.
+                shared.change(|s| s.belongs_to(&me.user, &data_dir()));
+            }
             shared.change(|s| s.set_linked(true));
             shared.tell(Update::Online);
             // On its own task: messages must not wait for this answer.
@@ -1128,6 +1228,7 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
                 {
                     shared.change(|s| s.mark(ARRANGED));
                 }
+                tell_read(&shared, &client, None).await;
                 blocked(&shared, &client).await;
                 groups(&shared, &client).await;
                 if let Some(me) = client.pn() {
@@ -1268,7 +1369,7 @@ async fn person_text(client: &Client, jid: &str) -> Option<String> {
     if jid.is_group() || jid.is_pn() || jid.is_lid() { Some(person(client, &jid).await) } else { None }
 }
 
-async fn on_message(shared: &Arc<Shared>, client: &Client, message: &wa::Message, info: &MessageInfo) {
+async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Message, info: &MessageInfo) {
     let source = &info.source;
     let status = source.chat.to_string() == store::STATUS;
     if !status && !(source.chat.is_group() || source.chat.is_pn() || source.chat.is_lid()) {
@@ -1290,13 +1391,25 @@ async fn on_message(shared: &Arc<Shared>, client: &Client, message: &wa::Message
         return;
     }
     if let Some((id, store::DELETED)) = correction(message) {
-        if shared.change(|s| s.together(|s| s.revoke(&chat, id, mine, &sender))) == Some(true) {
+        // WhatsApp lets me delete what others wrote only where I am an admin.
+        let admin = mine && source.chat.is_group();
+        if shared.change(|s| s.together(|s| s.revoke(&chat, id, mine, &sender, admin))) == Some(true) {
             forget_files(&chat, id);
+        } else if source.chat.is_group() && shared.read(|s| s.writer(&chat, id)).is_some() {
+            // On its own task: other messages must not wait for this answer.
+            let (shared, client, group, id) = (shared.clone(), client.clone(), source.chat.clone(), id.to_string());
+            tokio::spawn(async move {
+                if is_admin(&client, &group, &sender).await && shared.change(|s| s.together(|s| s.revoke(&chat, &id, false, &sender, true))) == Some(true) {
+                    forget_files(&chat, &id);
+                }
+            });
         }
         return;
     }
     if let Some((id, text)) = correction(message) {
-        shared.change(|s| s.rewrite(&chat, id, mine, &sender, text));
+        let edited = message.get_base_message().protocol_message.as_option().and_then(|change| change.edited_message.as_option());
+        let text = mentions(shared, client, edited.unwrap_or(message), text.into()).await;
+        shared.change(|s| s.rewrite(&chat, id, mine, &sender, &text));
         return;
     }
     let Some(text) = describe(message) else { return };
@@ -1362,6 +1475,8 @@ async fn on_history(shared: &Arc<Shared>, client: &Client, history: &wa::History
             pins.extend(m.message.as_option().and_then(|message| pinning(message, time)).map(|(id, until)| (time, id, until)));
             rows.extend(old_message(shared, client, m, &chat).await);
         }
+        // The phone lists the newest first; stored in the order they were written.
+        rows.reverse();
         pins.sort();
         shared.change(|s| {
             s.together(|s| {
@@ -1500,6 +1615,9 @@ fn describe(message: &wa::Message) -> Option<String> {
         return Some(text.into());
     }
     let m = message.get_base_message();
+    let named = |face: &str, name: &Option<String>, other: &str| format!("{face} {}", name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(other));
+    let polls = [&m.poll_creation_message, &m.poll_creation_message_v2, &m.poll_creation_message_v3];
+    let name;
     let kind = if once(message) && m.image_message.is_set() {
         "📷 View-once photo"
     } else if once(message) && m.video_message.is_set() {
@@ -1510,15 +1628,24 @@ fn describe(message: &wa::Message) -> Option<String> {
         "GIF"
     } else if m.video_message.is_set() {
         "🎬 Video"
+    } else if m.audio_message.as_option().is_some_and(|a| a.ptt != Some(true)) {
+        "🎵 Audio"
     } else if m.audio_message.is_set() {
         "🎤 Voice message"
     } else if m.sticker_message.is_set() {
         "Sticker"
-    } else if m.document_message.is_set() {
-        "📄 Document"
+    } else if let Some(document) = m.document_message.as_option() {
+        name = named("📄", &document.file_name, "Document");
+        &name
+    } else if let Some(poll) = polls.iter().find_map(|poll| poll.as_option()) {
+        name = named("📊 Poll:", &poll.name, "");
+        &name
     } else if m.location_message.is_set() || m.live_location_message.is_set() {
         "📍 Location"
-    } else if m.contact_message.is_set() || m.contacts_array_message.is_set() {
+    } else if let Some(contact) = m.contact_message.as_option() {
+        name = named("👤", &contact.display_name, "Contact");
+        &name
+    } else if m.contacts_array_message.is_set() {
         "👤 Contact"
     } else {
         return None;
@@ -1612,6 +1739,29 @@ mod tests {
         assert_eq!(anchors(&lost(&[0, 1, 5, 50])), [0]);
         assert_eq!(anchors(&lost(&[3, 60, 61])), [2, 59]);
         assert_eq!(anchors(&vec![true; 300]), [0, 50, 100, 150]);
+    }
+
+    #[test]
+    fn receipts_go_out_together_per_sender() {
+        let owed = |chat: &str, sender: &str, id: &str| (chat.to_string(), sender.to_string(), id.to_string());
+        let sent = receipts(vec![owed("1@g.us", "a", "1"), owed("1@g.us", "b", "2"), owed("1@g.us", "a", "3"), owed("7@lid", "", ""), owed("7@lid", "x", "4"), owed("7@lid", "y", "5")]);
+        let short: Vec<_> = sent.iter().map(|(chat, sender, ids)| format!("{chat} {sender} {}", ids.join("+"))).collect();
+        assert_eq!(short, ["1@g.us a 1+3", "1@g.us b 2", "7@lid  ", "7@lid  4+5"]);
+    }
+
+    #[test]
+    fn contacts_and_polls_are_built_and_shown() {
+        let card = contact_card("Budi; Toko, \nA", "62812@s.whatsapp.net");
+        let vcard = card.contact_message.as_option().unwrap().vcard.clone().unwrap();
+        assert!(vcard.contains("FN:Budi\\; Toko\\,  A\nTEL;type=CELL;waid=62812:+62812\n"), "{vcard}");
+        let made = poll("When?".into(), vec!["Mon".into(), "Tue".into()], true);
+        assert_eq!(made.poll_creation_message.as_option().unwrap().selectable_options_count, Some(2));
+        assert_eq!(describe(&made).as_deref(), Some("📊 Poll: When? (open on your phone)"));
+        let one = poll("When?".into(), vec!["Mon".into(), "Tue".into()], false);
+        assert_eq!(one.poll_creation_message_v3.as_option().unwrap().selectable_options_count, Some(1));
+        let mut file = wa::Message::default();
+        file.document_message.get_or_insert_default().file_name = Some("a.pdf".into());
+        assert_eq!(describe(&file).as_deref(), Some("📄 a.pdf (open on your phone)"));
     }
 
     #[test]

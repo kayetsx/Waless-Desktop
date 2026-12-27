@@ -117,8 +117,8 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
     let chat = app.chats.iter().find(|chat| chat.jid == open.jid).unwrap_or(open).clone();
     let jid = chat.jid.clone();
     let order = match what {
-        Do::Paste => return super::paste(),
-        Do::Attach => return super::attach(),
+        Do::Paste => return super::paste(app),
+        Do::Attach => return super::attach(app),
         Do::Unread => Order::Unread(jid),
         Do::Mute => Order::Mute(jid, (!chat.muted).then_some(0)),
         Do::Archive => Order::Archive(jid, !chat.archived),
@@ -154,7 +154,7 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
 
 /// Closes one thing, the topmost.
 fn escape(app: &mut App) {
-    if app.viewer.take().is_some() || app.story.take().is_some() || app.actions.take().is_some() || app.menu.take().is_some() {
+    if app.adding.take().is_some() || app.viewer.take().is_some() || app.story.take().is_some() || app.actions.take().is_some() || app.menu.take().is_some() {
     } else if app.page.take().is_some() || app.panel.take().is_some() {
     } else if !app.attached.is_empty() {
         app.attached.clear();

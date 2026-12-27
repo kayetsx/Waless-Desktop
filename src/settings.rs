@@ -40,6 +40,25 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Waless")
 }
 
+/// Makes this the only Waless on these chats, or shows the one that is running and returns false.
+pub fn alone() -> bool {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let Ok(file) = fs::File::create(dir.join("lock")) else { return true }; // opening the chats reports the real problem
+    // The other one may still be starting, without its icon, or closing to make room for a new version.
+    for _ in 0..100 {
+        if !matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            std::mem::forget(file); // locked until the program ends
+            return true;
+        }
+        if crate::tray::show_running() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 impl Settings {
     /// Never fails: a broken file is set aside and the defaults are used.
     pub fn load(dir: &Path) -> Self {

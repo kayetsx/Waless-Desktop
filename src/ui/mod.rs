@@ -1,4 +1,5 @@
 mod actions;
+mod attach;
 mod icon;
 mod keys;
 mod menu;
@@ -23,7 +24,7 @@ use jiff::tz::TimeZone;
 use self::icon::{icon_button, labeled};
 use self::moving::{Reel, moving};
 use self::smooth::smooth;
-use crate::media::{self, Cached, Pic, Pixels};
+use crate::media::{self, Cached, File, Pic, Pixels};
 use crate::settings::{Settings, data_dir, demo};
 use crate::store::{self, Chat, Kind, List, Message, Poster, Store};
 use crate::theme::{self, Colors};
@@ -107,10 +108,12 @@ struct App {
     search: String,
     filter: Filter,
     draft: String,
-    /// Words typed in other chats and not sent.
-    drafts: HashMap<String, String>,
-    /// Photos and videos that go with the next words.
-    attached: Vec<(PathBuf, Handle)>,
+    /// Words and files left unsent in other chats.
+    drafts: HashMap<String, (String, Vec<(File, Option<Handle>)>)>,
+    /// Files that go with the next words, and what they look like.
+    attached: Vec<(File, Option<Handle>)>,
+    /// The menu behind the +, while it is open.
+    adding: Option<attach::Page>,
     /// The sticker and emoji panel, while it is open.
     panel: Option<stickers::Panel>,
     /// Chats whose lost pictures my phone was already asked for.
@@ -132,6 +135,8 @@ struct App {
     /// Why the last thing I asked for did not work.
     notice: String,
     pictures: HashMap<Pic, Handle>,
+    /// The sizes of photos of this chat, so that one out of view leaves its space behind.
+    shapes: HashMap<Pic, Size>,
     /// Stickers and GIFs that move now, and those that should.
     moving: HashMap<Pic, Arc<Reel>>,
     playing: HashSet<Pic>,
@@ -191,10 +196,12 @@ enum Msg {
     Story(story::Msg),
     Key(Named),
     Shortcut(keys::Do),
-    /// Choose a photo or video to send.
-    Attach,
-    /// Files to send, each with its preview if it can be sent.
-    Attached(Vec<(PathBuf, Option<Pixels>)>),
+    Attached(Attached),
+    Adding(attach::Msg),
+    /// Put the cursor in the message box.
+    Write,
+    /// A photo went out of view.
+    Gone(Pic),
     Detach(usize),
     Resized,
     Older,
@@ -206,6 +213,15 @@ enum Msg {
     Retry(String),
     ShowSettings,
     Settings(settings::Msg),
+}
+
+/// Files to send, each with its preview if it has one.
+#[derive(Debug, Clone)]
+struct Attached {
+    chat: String,
+    files: Vec<(File, Option<Pixels>)>,
+    /// There were more than fit.
+    more: bool,
 }
 
 /// Noto Color Emoji, free to ship. Only the parts that are used take up memory.
@@ -293,6 +309,7 @@ fn new(store: Store, settings: Settings) -> App {
         draft: String::new(),
         drafts: HashMap::new(),
         attached: Vec::new(),
+        adding: None,
         panel: None,
         recovered: HashSet::new(),
         expanded: HashSet::new(),
@@ -305,6 +322,7 @@ fn new(store: Store, settings: Settings) -> App {
         lists: Vec::new(),
         notice: String::new(),
         pictures: HashMap::new(),
+        shapes: HashMap::new(),
         moving: HashMap::new(),
         playing: HashSet::new(),
         asked: HashSet::new(),
@@ -339,6 +357,11 @@ fn subscription(app: &App) -> Subscription<Msg> {
 fn to_end() -> Task<Msg> {
     // The list is anchored at the bottom, so its start is the newest message.
     iced::widget::operation::snap_to("messages", scrollable::RelativeOffset::START)
+}
+
+/// Puts the cursor in the message box, so the next keys are the message.
+fn write() -> Task<Msg> {
+    iced::widget::operation::focus("draft")
 }
 
 impl App {
@@ -384,19 +407,27 @@ impl App {
         self.mark_read();
     }
 
-    /// Tells people their messages were read, only while I can actually see them.
-    /// Closes the open chat and keeps the words that were not sent.
+    /// Closes the open chat and keeps what was not sent.
     fn leave(&mut self) {
-        let draft = std::mem::take(&mut self.draft);
+        let (draft, files) = (std::mem::take(&mut self.draft), std::mem::take(&mut self.attached));
         if let Some(chat) = self.open.take()
-            && !draft.trim().is_empty()
+            && !(draft.trim().is_empty() && files.is_empty())
         {
-            self.drafts.insert(chat.jid, draft);
+            self.drafts.insert(chat.jid, (draft, files));
         }
-        (self.panel, self.actions, self.replying) = (None, None, None);
-        self.attached.clear();
+        (self.panel, self.actions, self.replying, self.adding) = (None, None, None, None);
     }
 
+    /// What is being written in a chat, open or not.
+    fn unsent(&mut self, chat: &str) -> (&mut String, &mut Vec<(File, Option<Handle>)>) {
+        if self.open.as_ref().is_some_and(|open| open.jid == chat) {
+            return (&mut self.draft, &mut self.attached);
+        }
+        let (draft, files) = self.drafts.entry(chat.into()).or_default();
+        (draft, files)
+    }
+
+    /// Tells people their messages were read, only while I can actually see them.
     fn mark_read(&self) {
         if self.focused
             && self.page.is_none()
@@ -450,41 +481,52 @@ impl App {
     fn forget_pictures(&mut self) {
         self.pictures.retain(|pic, _| matches!(pic, Pic::Avatar(_)));
         self.asked.retain(|pic| matches!(pic, Pic::Avatar(_)));
+        self.shapes.clear();
         self.moving.clear();
         self.playing.clear();
     }
 }
 
 /// Reads previews on a thread of its own, because dialogs, the clipboard and videos block.
-fn attaching(files: impl FnOnce() -> Vec<PathBuf> + Send + 'static) -> Task<Msg> {
+fn attaching(chat: String, files: impl FnOnce() -> Vec<File> + Send + 'static) -> Task<Msg> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        let preview = |file: PathBuf| {
-            let small = if media::is_video(&file) {
-                player::frames(&file, SMALL, 1).pop().map(|(pixels, _)| pixels)
+        let preview = |mut file: File| {
+            if file.plain || media::is_audio(&file.path) {
+                return (file, None);
+            }
+            let small = if media::is_video(&file.path) {
+                player::frames(&file.path, SMALL, 1).pop().map(|(pixels, _)| pixels)
             } else {
-                std::fs::read(&file).ok().and_then(|bytes| media::decode(&bytes, SMALL))
+                std::fs::read(&file.path).ok().and_then(|bytes| media::decode(&bytes, SMALL))
             };
+            // Anything that is not a photo or video goes as a document.
+            file.plain = small.is_none();
             (file, small)
         };
         // Copying a whole folder by mistake should not fill the window.
-        tx.send(files().into_iter().take(10).map(preview).collect())
+        let mut files: Vec<File> = files().into_iter().filter(|file| file.path.is_file()).collect();
+        let more = files.len() > 10;
+        files.truncate(10);
+        tx.send(Attached { chat, files: files.into_iter().map(preview).collect(), more })
     });
-    Task::perform(rx, |found| Msg::Attached(found.unwrap_or_default()))
+    Task::perform(rx, |found| found.map_or(Msg::Write, Msg::Attached))
 }
 
-fn attach() -> Task<Msg> {
-    attaching(|| tray::pick_photo(true).into_iter().collect())
+fn attach(app: &App) -> Task<Msg> {
+    let Some(chat) = app.open.as_ref().map(|c| c.jid.clone()) else { return Task::none() };
+    attaching(chat, || tray::pick(tray::MEDIA).map(|path| File { path, plain: false }).into_iter().collect())
 }
 
-fn paste() -> Task<Msg> {
-    attaching(|| match tray::pasted() {
-        Some(tray::Pasted::Files(files)) => files,
+fn paste(app: &App) -> Task<Msg> {
+    let Some(chat) = app.open.as_ref().map(|c| c.jid.clone()) else { return Task::none() };
+    attaching(chat, || match tray::pasted() {
+        Some(tray::Pasted::Files(files)) => files.into_iter().map(|path| File { path, plain: false }).collect(),
         Some(tray::Pasted::Picture(bytes)) => {
             // In the folder that is emptied at each start.
             let file = media::gifs_dir().join(format!("pasted-{}.png", jiff::Timestamp::now().as_millisecond()));
             let saved = std::fs::create_dir_all(media::gifs_dir()).is_ok() && media::from_clipboard(&bytes).is_some_and(|png| std::fs::write(&file, png).is_ok());
-            if saved { vec![file] } else { Vec::new() }
+            if saved { vec![File { path: file, plain: false }] } else { Vec::new() }
         }
         None => Vec::new(),
     })
@@ -592,7 +634,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             // The picker blocks, so it gets a thread of its own.
             let (tx, rx) = futures::channel::oneshot::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(tray::pick_photo(false).map(|path| {
+                let _ = tx.send(tray::pick(tray::PHOTO).map(|path| {
                     let preview = std::fs::read(&path).ok().and_then(|bytes| media::decode(&bytes, SMALL));
                     (path, preview)
                 }));
@@ -655,8 +697,13 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::Need { pic, fetch } => return app.need(pic, fetch),
         Msg::Decoded(pic, pixels) => {
-            app.asked.remove(&pic);
+            if !app.asked.remove(&pic) {
+                return Task::none(); // it left the view meanwhile
+            }
             if let Some(pixels) = pixels {
+                if matches!(pic, Pic::Media { .. }) {
+                    app.shapes.insert(pic.clone(), Size::new(pixels.width as f32, pixels.height as f32));
+                }
                 app.pictures.insert(pic.clone(), handle(pixels));
                 if app.playing.contains(&pic) {
                     return play(pic);
@@ -675,6 +722,15 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 app.need(pic, true)
             };
         }
+        Msg::Gone(pic) => {
+            app.pictures.remove(&pic);
+            // A download goes on; only what is being read from disk is dropped.
+            if matches!(pic.cached(), Cached::Yes) {
+                app.asked.remove(&pic);
+            }
+        }
+        Msg::Write => return write(),
+        Msg::Adding(msg) => return attach::update(app, msg),
         Msg::Rest(pic) => {
             app.playing.remove(&pic);
             app.moving.remove(&pic);
@@ -699,15 +755,16 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             }
         }
         Msg::Shortcut(what) => return keys::update(app, what),
-        Msg::Attach => return attach(),
         Msg::Attached(found) => {
-            if found.iter().any(|(_, preview)| preview.is_none()) {
-                app.notice = "Waless can send JPG, PNG and WebP photos and MP4 videos.".into();
+            if found.more {
+                app.notice = "Only the first 10 files were added.".into();
+            } else if !found.files.is_empty() {
+                app.notice.clear();
             }
-            if app.open.is_some() {
-                app.attached.extend(found.into_iter().filter_map(|(file, preview)| Some((file, handle(preview?)))));
-                return iced::widget::operation::focus("draft");
-            }
+            // They wait in the chat they were chosen for, even if another one is open now.
+            let files = found.files.into_iter().map(|(file, preview)| (file, preview.map(handle)));
+            app.unsent(&found.chat).1.extend(files);
+            return write();
         }
         Msg::Detach(i) => {
             if i < app.attached.len() {
@@ -725,7 +782,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::Open(chat) => {
             app.leave();
-            app.draft = app.drafts.remove(&chat.jid).unwrap_or_default();
+            (app.draft, app.attached) = app.drafts.remove(&chat.jid).unwrap_or_default();
             app.open = Some(chat);
             app.forget_pictures();
             app.limit = PAGE;
@@ -734,7 +791,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if app.messages.iter().any(lost) && app.open.as_ref().is_some_and(|chat| !app.recovered.contains(&chat.jid)) {
                 app.recover();
             }
-            return to_end();
+            return Task::batch([to_end(), write()]);
         }
         Msg::Older => {
             app.limit += PAGE;
@@ -765,7 +822,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                     app.replying = None;
                     app.draft.clear();
                 }
-                return to_end();
+                return Task::batch([to_end(), write()]);
             }
             if let Some(chat) = app.open.as_ref().map(|c| c.jid.clone())
                 && !text.is_empty()
@@ -773,7 +830,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             {
                 app.replying = None;
                 app.draft.clear();
-                return to_end();
+                return Task::batch([to_end(), write()]);
             }
         }
         Msg::Retry(id) => {
@@ -842,6 +899,17 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             app.composer.notice = why;
         }
         Update::Blocked(people) => app.blocked = people.into_iter().collect(),
+        Update::Unsent { chat, text, files, about } => {
+            let (draft, _) = app.unsent(&chat);
+            // Before what was typed meanwhile.
+            *draft = format!("{text} {draft}").trim().into();
+            if let Some(about) = about.filter(|_| app.open.as_ref().is_some_and(|open| open.jid == chat)) {
+                app.replying = app.messages.iter().find(|m| m.id == about).cloned();
+            }
+            if !files.is_empty() {
+                return attaching(chat, move || files);
+            }
+        }
         Update::Notice(why) => app.notice = why,
         Update::NewPhoto(jid) => {
             let pic = Pic::Avatar(jid);
@@ -853,6 +921,10 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
         Update::LoggedOut { confirmed } => {
             app.linked = false;
             app.page = None;
+            // The next account must not write into this one's chats.
+            app.leave();
+            app.drafts.clear();
+            app.poster = None;
             app.stop(if confirmed {
                 "You are logged out. Scan a new QR code to continue.".into()
             } else {
@@ -872,6 +944,8 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
 impl App {
     fn stop(&mut self, why: String) {
         self.orders = None;
+        // These will not be answered any more, so they may be asked for again.
+        self.asked.clear();
         if !self.closing {
             self.link = Link::Off(why);
         }
@@ -937,6 +1011,39 @@ fn fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
         border: Border::default().rounded(radius),
         ..Default::default()
     }
+}
+
+/// A box to type in, without the hard edge.
+fn field(c: Colors, radius: f32) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, status| text_input::Style {
+        background: c.background.into(),
+        border: Border {
+            color: if matches!(status, text_input::Status::Focused { .. }) { c.accent } else { c.text.scale_alpha(0.15) },
+            width: 1.0,
+            radius: radius.into(),
+        },
+        icon: c.text.scale_alpha(0.6),
+        placeholder: c.text.scale_alpha(0.6),
+        value: c.text,
+        selection: c.accent.scale_alpha(0.35),
+    }
+}
+
+/// The message box lies in a frame that it shares with its buttons.
+fn bare(c: Colors) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |theme, status| text_input::Style { background: Color::TRANSPARENT.into(), border: Border::default(), ..field(c, 0.0)(theme, status) }
+}
+
+/// An icon without a square of its own, except while it is on or under the pointer.
+fn flat<'a>(code: char, name: &'a str, on: bool, c: Colors, msg: Msg) -> Element<'a, Msg> {
+    let face = button(container(icon::icon(code, 18.0)).center(22)).padding(9).on_press(msg).style(move |_, status| button::Style {
+        background: (on || status == button::Status::Hovered).then(|| c.text.scale_alpha(0.12).into()),
+        text_color: c.text,
+        border: Border::default().rounded(10),
+        ..Default::default()
+    });
+    let name = container(text(name).size(12).color(theme::ink(c.text))).padding([4, 9]).style(fill(c.text, 6.0));
+    iced::widget::tooltip(face, name, Position::Top).gap(6).into()
 }
 
 fn pill<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>, on: bool, c: Colors, msg: M) -> Element<'a, M> {
@@ -1175,7 +1282,7 @@ fn side(app: &App, c: Colors) -> Element<'_, Msg> {
     };
     let rows = match app.tab {
         Tab::Chats => {
-            list = list.push(text_input("Search or start a chat", &app.search).id("search").on_input(Msg::Search).padding(11).icon(text_input::Icon {
+            list = list.push(text_input("Search or start a chat", &app.search).id("search").on_input(Msg::Search).style(field(c, 10.0)).padding(11).icon(text_input::Icon {
                 font: icon::FONT,
                 code_point: icon::SEARCH,
                 size: Some(14.into()),
@@ -1215,7 +1322,7 @@ fn communities(app: &App, c: Colors) -> Element<'_, Msg> {
     let mut rows = column![].spacing(4);
     rows = rows.push(match &app.naming {
         Some(name) => Element::from(row![
-            text_input("Community name", name).on_input(|n| Msg::Naming(Some(n))).on_submit(Msg::Create).padding(11),
+            text_input("Community name", name).on_input(|n| Msg::Naming(Some(n))).on_submit(Msg::Create).style(field(c, 10.0)).padding(11),
             labeled(icon::PLUS, "Create", true, c, Msg::Create),
             labeled(icon::CLOSE, "Cancel", false, c, Msg::Naming(None)),
         ].spacing(8).padding(12).align_y(Center)),
@@ -1308,7 +1415,7 @@ fn composer(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
         })).spacing(8));
         "Type a status"
     };
-    page = page.push(text_input(hint, &status.text).on_input(Msg::StatusText).padding(11));
+    page = page.push(text_input(hint, &status.text).on_input(Msg::StatusText).style(field(c, 10.0)).padding(11));
     let mut actions = row![].spacing(8);
     actions = actions.push(if status.photo.is_some() {
         labeled(icon::DELETE, "Remove photo", false, c, Msg::DropPhoto)
@@ -1391,15 +1498,23 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     if let Some(m) = &app.pinned {
         body = body.push(actions::pinned(m, c));
     }
-    body = body.push(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill)));
+    // A click beside the messages goes on writing.
+    let talk = mouse_area(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill))).on_press(Msg::Write);
+    body = body.push(stack![talk].push(app.adding.as_ref().map(|page| attach::view(page, c))));
     if let Some(m) = &app.replying {
         body = body.push(actions::replying(m, c));
     }
     if !app.attached.is_empty() {
         let files = app.attached.iter().enumerate().map(|(i, (file, preview))| {
-            let mut face = row![image(preview.clone()).height(72)].spacing(6).align_y(Center);
-            if media::is_video(file) {
-                face = face.push(icon::icon(icon::PLAY, 16.0));
+            let mut face = row![].spacing(8).height(72).align_y(Center);
+            if let Some(preview) = preview {
+                face = face.push(image(preview.clone()).height(72));
+                if media::is_video(&file.path) {
+                    face = face.push(icon::icon(icon::PLAY, 16.0));
+                }
+            } else {
+                let name = file.path.file_name().unwrap_or_default().to_string_lossy().chars().take(40).collect::<String>();
+                face = face.push(icon::icon(if file.plain { icon::DOCUMENT } else { icon::AUDIO }, 20.0)).push(text(name).size(14));
             }
             face.push(icon_button(icon::CLOSE, "Remove", false, c, Position::Top, Msg::Detach(i))).into()
         });
@@ -1409,13 +1524,13 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
         body = body.push(stickers::view(app, panel, c));
     }
     body.push(
-        container(row![
-            icon_button(icon::STICKER, "Stickers and emoji", app.panel.is_some(), c, Position::Top, Msg::Panel(stickers::Msg::Toggle)),
-            icon_button(icon::PLUS, "Attach a photo or video", false, c, Position::Top, Msg::Attach),
-            text_input(if app.attached.is_empty() { "Message" } else { "Add a caption" }, &app.draft).id("draft").on_input(Msg::Draft).on_submit(Msg::Send).padding(10),
+        container(container(row![
+            flat(icon::PLUS, "Attach", app.adding.is_some(), c, Msg::Adding(attach::Msg::Toggle)),
+            flat(icon::STICKER, "Stickers and emoji", app.panel.is_some(), c, Msg::Panel(stickers::Msg::Toggle)),
+            text_input(if app.attached.is_empty() { "Type a message" } else { "Add a caption" }, &app.draft).id("draft").on_input(Msg::Draft).on_submit(Msg::Send).style(bare(c)).size(15).padding([10, 8]),
             icon_button(icon::SEND, "Send", true, c, Position::Top, Msg::Send),
-        ].spacing(8).align_y(Center))
-        .padding(10)
+        ].spacing(2).align_y(Center)).padding(5).style(fill(c.background, 14.0)))
+        .padding([8, 14])
         .style(fill(c.panel, 0.0)),
     )
     .into()
@@ -1450,10 +1565,13 @@ fn gif<'a>(app: &App, pic: Pic) -> Element<'a, Msg> {
 fn photo<'a>(app: &App, pic: Pic, c: Colors) -> Element<'a, Msg> {
     let face: Element<_> = match app.pictures.get(&pic) {
         Some(found) => mouse_area(image(found.clone())).on_press(Msg::View(pic.clone())).interaction(iced::mouse::Interaction::Pointer).into(),
+        None if app.shapes.contains_key(&pic) => space().width(app.shapes[&pic].width).height(app.shapes[&pic].height).into(),
         None if app.asked.contains(&pic) => container(text("Downloading...").size(13)).center_x(200).padding(24).into(),
         None => labeled(icon::PHOTO, if app.failed.contains(&pic) { "Could not load. Try again" } else { "Show photo" }, false, c, Msg::Need { pic: pic.clone(), fetch: true }),
     };
-    sensor(face).key(pic.clone()).on_show(move |_| Msg::Need { pic: pic.clone(), fetch: true }).into()
+    // Read a little before it comes into view, and dropped once it is well out of it.
+    let gone = Msg::Gone(pic.clone());
+    sensor(face).key(pic.clone()).anticipate(800).on_show(move |_| Msg::Need { pic: pic.clone(), fetch: true }).on_hide(gone).into()
 }
 
 /// A button that downloads a video once, then opens it in the PC's player.
@@ -1470,7 +1588,7 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     let pic = Pic::Media { chat: chat.into(), id: m.id.clone() };
     let is_gif = m.kind == Kind::Video && m.text.starts_with("GIF");
     // Pictures fill their bubble up to a thin edge; words keep some room around them.
-    let framed = is_gif || (m.kind == Kind::Photo && app.pictures.contains_key(&pic));
+    let framed = is_gif || (m.kind == Kind::Photo && (app.pictures.contains_key(&pic) || app.shapes.contains_key(&pic)));
     let inset = if framed { iced::Padding::from([2, 8]) } else { iced::Padding::ZERO };
     let mut body = column![].spacing(3);
     if named {
@@ -1614,7 +1732,7 @@ mod tests {
                 let mut ui = UserInterface::build(view(app), ROOM, cache.take().unwrap(), &mut renderer);
                 let _ = ui.update(&events, mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
                 cache = Some(ui.into_cache());
-                for message in messages.into_iter().filter(|m| !matches!(m, Msg::Need { .. } | Msg::Play(_) | Msg::Rest(_))) {
+                for message in messages.into_iter().filter(|m| !matches!(m, Msg::Need { .. } | Msg::Play(_) | Msg::Rest(_) | Msg::Gone(_))) {
                     let _ = update(app, message);
                 }
             }
@@ -1683,10 +1801,11 @@ mod tests {
         act(&mut app, input, &[key("e", Modifiers::CTRL | Modifiers::ALT)]);
         assert!(app.panel.is_some());
         let picture = media::decode(&png, SMALL);
-        let _ = update(&mut app, Msg::Attached(vec![("a.png".into(), picture.clone()), ("b.mp4".into(), picture), ("c.pdf".into(), None)]));
-        assert_eq!((app.attached.len(), app.notice.is_empty()), (2, false));
+        let file = |name: &str| File { path: name.into(), plain: false };
+        let _ = update(&mut app, Msg::Attached(Attached { chat: "1@g.us".into(), files: vec![(file("a.png"), picture.clone()), (file("b.mp4"), picture.clone()), (File { path: "c.pdf".into(), plain: true }, None)], more: true }));
+        assert_eq!((app.attached.len(), app.notice.is_empty()), (3, false));
         act(&mut app, input, &[key("Esc", none)]);
-        assert!(app.panel.is_none() && app.attached.len() == 2, "Escape closes one thing at a time");
+        assert!(app.panel.is_none() && app.attached.len() == 3, "Escape closes one thing at a time");
         act(&mut app, input, &[]);
         act(&mut app, input, &[key("Esc", none), key("Esc", none)]);
         assert!(app.attached.is_empty() && app.replying.is_none() && app.open.is_some());
@@ -1699,6 +1818,32 @@ mod tests {
         assert_eq!(app.open.as_ref().map(|c| c.name.as_str()), Some("Andi"));
         act(&mut app, input, &[key("]", Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)]);
         assert_eq!((app.open.as_ref().unwrap().name.as_str(), app.draft.as_str()), ("Family group", "h"), "unsent words are kept");
+        // Files that were chosen for another chat, and what could not be sent, wait in their own chat.
+        let _ = update(&mut app, Msg::Attached(Attached { chat: "101@s.whatsapp.net".into(), files: vec![(file("a.png"), picture)], more: false }));
+        let _ = update(&mut app, Msg::Wa(Update::Unsent { chat: "101@s.whatsapp.net".into(), text: "words".into(), files: Vec::new(), about: None }));
+        let _ = update(&mut app, Msg::Wa(Update::Unsent { chat: "1@g.us".into(), text: "again".into(), files: Vec::new(), about: Some("999".into()) }));
+        assert_eq!((app.attached.len(), app.draft.as_str(), app.replying.is_some()), (0, "again h", true));
+        let andi = app.chats.iter().find(|c| c.name == "Andi").unwrap().clone();
+        let _ = update(&mut app, Msg::Open(andi));
+        assert_eq!((app.attached.len(), app.draft.as_str()), (1, "words"));
+        act(&mut app, input, &[]);
+        // The menu behind the +, and its pages.
+        act(&mut app, Point::new(PLUS.0, PLUS.1), &left);
+        assert!(app.adding.is_some(), "the + opens its menu");
+        act(&mut app, input, &[]);
+        for page in [attach::Msg::Contact, attach::Msg::Poll] {
+            let _ = update(&mut app, Msg::Adding(page));
+            act(&mut app, input, &[]);
+        }
+        act(&mut app, Point::new(1300.0, 300.0), &left);
+        assert!(app.adding.is_none(), "a click beside it closes it");
+        // A photo that left the view gives its memory back but keeps its place.
+        let pic = Pic::Media { chat: "1@g.us".into(), id: "996".into() };
+        app.asked.insert(pic.clone());
+        let _ = update(&mut app, Msg::Decoded(pic.clone(), media::decode_photo(&png)));
+        assert!(app.pictures.contains_key(&pic));
+        let _ = update(&mut app, Msg::Gone(pic.clone()));
+        assert!(!app.pictures.contains_key(&pic) && app.shapes.contains_key(&pic));
         act(&mut app, input, &[key(",", Modifiers::CTRL | Modifiers::ALT)]);
         assert!(app.page.is_some());
         let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -9999.0 } });
@@ -1706,7 +1851,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    const SMILEY: (f32, f32) = (642.0, 865.0);
+    const PLUS: (f32, f32) = (643.0, 867.0);
+    const SMILEY: (f32, f32) = (685.0, 867.0);
 
     fn image_file(path: PathBuf, pixels: Vec<u8>) {
         ::image::RgbaImage::from_raw(1400, 900, pixels).unwrap().save(path).unwrap();

@@ -137,6 +137,10 @@ const NAME: &str = "CASE WHEN n.source = 2 THEN n.name ELSE '~' || n.name END";
 /// The same as a chat's title: someone I never saved shows as their number, when it is known.
 const TITLE: &str = "CASE WHEN n.source = 2 THEN n.name WHEN n.jid NOT LIKE '%@s.whatsapp.net' THEN '~' || n.name END";
 
+/// The most read receipts one opened chat sends. Beyond that the chat as a whole is marked as read:
+/// thousands at once look like a robot.
+const RECEIPTS: u32 = 300;
+
 pub struct Store(Connection);
 
 impl Store {
@@ -213,6 +217,17 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 6 {
+            // `place` tells messages of the same second apart: a later one is larger.
+            // `owed` are read receipts WhatsApp has not taken yet; an empty id means the whole chat.
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE messages ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE owed (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -230,7 +245,28 @@ impl Store {
 
     pub fn set_linked(&self, linked: bool) -> Result<()> {
         // These belong to the account that is leaving.
-        self.0.execute_batch(if linked { "INSERT OR IGNORE INTO meta VALUES ('linked')" } else { "DELETE FROM meta; DELETE FROM stickers; DELETE FROM favorites; DELETE FROM lists; DELETE FROM listed" })
+        self.0.execute_batch(if linked {
+            "INSERT OR IGNORE INTO meta VALUES ('linked')"
+        } else {
+            "DELETE FROM meta WHERE key NOT LIKE 'account %'; DELETE FROM stickers; DELETE FROM favorites; DELETE FROM lists; DELETE FROM listed; DELETE FROM owed"
+        })
+    }
+
+    /// Notes whose chats these are. If they are someone else's, they move to a file of their own in `dir` first.
+    pub fn belongs_to(&self, account: &str, dir: &Path) -> Result<()> {
+        let mark = format!("account {account}");
+        let before: Option<String> = self.0.query_row("SELECT key FROM meta WHERE key LIKE 'account %'", [], |r| r.get(0)).optional()?;
+        if before.as_ref().is_some_and(|before| *before != mark) {
+            let old = dir.join(format!("chats-old-{}.db", jiff::Timestamp::now().as_millisecond()));
+            self.0.execute("VACUUM INTO ?1", [old.to_string_lossy()])?;
+            self.together(|s| {
+                let mut tables = s.0.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?;
+                let tables: Vec<String> = tables.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+                tables.iter().try_for_each(|table| s.0.execute(&format!("DELETE FROM {table}"), []).map(drop))?;
+                s.set_linked(true)
+            })?;
+        }
+        self.mark(&mark)
     }
 
     /// Whether something was marked as done for the account linked now.
@@ -245,9 +281,9 @@ impl Store {
     /// Stores a message once. Returns whether it was new.
     pub fn add(&self, chat: &str, m: &Message, unread: bool) -> Result<bool> {
         let new = self.0.execute(
-            "INSERT OR IGNORE INTO messages (chat, id, sender, mine, text, quote, time, status, kind, media, starred)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![chat, m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, m.kind as i64, m.media, m.starred],
+            "INSERT OR IGNORE INTO messages (chat, id, sender, mine, text, quote, time, status, kind, media, starred, place)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![chat, m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, m.kind as i64, m.media, m.starred, jiff::Timestamp::now().as_nanosecond() as i64],
         )? > 0;
         if !new {
             // Saved by a version that did not keep pictures.
@@ -387,18 +423,17 @@ impl Store {
         self.0.execute("UPDATE chats SET marked = ?2, unread = CASE WHEN ?2 THEN unread ELSE 0 END WHERE jid = ?1", params![chat, on]).map(drop)
     }
 
-    pub fn marked(&self, chat: &str) -> bool {
-        self.0.query_row("SELECT marked FROM chats WHERE jid = ?1", [chat], |r| r.get(0)).unwrap_or(false)
-    }
-
-    /// Removes a chat's messages, and with `delete` also the chat from the list.
-    pub fn clear(&self, chat: &str, delete: bool) -> Result<()> {
-        for table in ["messages", "reactions", "receipts"] {
-            self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat])?;
+    /// Removes a chat's messages up to a time, and with `delete` also the chat from the list, unless newer ones are left.
+    pub fn clear(&self, chat: &str, delete: bool, upto: i64) -> Result<()> {
+        self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2", params![chat, upto])?;
+        for table in ["reactions", "receipts"] {
+            self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id NOT IN (SELECT id FROM messages WHERE chat = ?1)"), [chat])?;
         }
-        self.0.execute("UPDATE chats SET unread = 0, marked = 0 WHERE jid = ?1", [chat])?;
+        let left = "(SELECT count(*) FROM messages WHERE chat = ?1 AND NOT mine)";
+        self.0.execute(&format!("UPDATE chats SET unread = min(unread, {left}), marked = 0 WHERE jid = ?1"), [chat])?;
         if delete {
-            self.0.execute("UPDATE chats SET time = 0, archived = 0, pinned = 0 WHERE jid = ?1", [chat])?;
+            let newest = "(SELECT coalesce(max(time), 0) FROM messages WHERE chat = ?1)";
+            self.0.execute(&format!("UPDATE chats SET time = {newest}, archived = 0, pinned = 0 WHERE jid = ?1"), [chat])?;
         }
         Ok(())
     }
@@ -441,11 +476,12 @@ impl Store {
         ["messages", "reactions", "receipts"].iter().try_for_each(|table| self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id = ?2"), [chat, id]).map(drop))
     }
 
-    /// Its writer deleted a message for everyone. Returns whether it really was the writer.
-    pub fn revoke(&self, chat: &str, id: &str, mine: bool, sender: &str) -> Result<bool> {
+    /// Its writer, or with `admin` an admin of the group, deleted a message for everyone.
+    /// Returns false when it was someone who may not.
+    pub fn revoke(&self, chat: &str, id: &str, mine: bool, sender: &str, admin: bool) -> Result<bool> {
         let sql = "UPDATE messages SET text = ?5, quote = NULL, kind = 0, media = NULL, starred = 0, pinned = 0
-                   WHERE chat = ?1 AND id = ?2 AND mine = ?3 AND (mine OR sender = ?4)";
-        let done = self.0.execute(sql, params![chat, id, mine, sender, DELETED])? > 0;
+                   WHERE chat = ?1 AND id = ?2 AND (?6 OR (mine = ?3 AND (mine OR sender = ?4)))";
+        let done = self.0.execute(sql, params![chat, id, mine, sender, DELETED, admin])? > 0;
         if done {
             self.0.execute("DELETE FROM reactions WHERE chat = ?1 AND id = ?2", [chat, id])?;
         }
@@ -470,8 +506,8 @@ impl Store {
     }
 
     /// The ids of messages that may have a picture on disk.
-    pub fn pictured(&self, chat: &str) -> Result<Vec<String>> {
-        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0")?.query_map([chat], |r| r.get(0))?.collect()
+    pub fn pictured(&self, chat: &str, upto: i64) -> Result<Vec<String>> {
+        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0 AND time <= ?2")?.query_map(params![chat, upto], |r| r.get(0))?.collect()
     }
 
     /// My favorite chats in order: (WhatsApp's id, the chat here).
@@ -519,7 +555,7 @@ impl Store {
         let mut query = self.0.prepare(
             "SELECT id, sender, mine, time, media IS NULL AND kind = 0 AND
                (text LIKE '📷 Photo%' OR text LIKE '🎬 Video%' OR text = 'Sticker (open on your phone)')
-             FROM messages WHERE chat = ?1 ORDER BY time DESC, id DESC LIMIT 500",
+             FROM messages WHERE chat = ?1 ORDER BY time DESC, place DESC, id DESC LIMIT 500",
         )?;
         query.query_map([chat], |r| Ok(Outline { id: r.get(0)?, sender: r.get(1)?, mine: r.get(2)?, time: r.get(3)?, lost: r.get(4)? }))?.collect()
     }
@@ -599,13 +635,23 @@ impl Store {
             .map(drop)
     }
 
-    /// Clears the unread count and returns (sender, id) of the messages it covered.
-    pub fn read(&self, chat: &str) -> Result<Vec<(String, String)>> {
-        let unread: Option<u32> = self.0.query_row("SELECT unread FROM chats WHERE jid = ?1", [chat], |r| r.get(0)).optional()?;
-        let mut query = self.0.prepare("SELECT sender, id FROM messages WHERE chat = ?1 AND NOT mine ORDER BY time DESC LIMIT ?2")?;
-        let rows = query.query_map(params![chat, unread.unwrap_or(0)], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
-        self.0.execute("UPDATE chats SET unread = 0, marked = 0 WHERE jid = ?1", [chat])?;
-        Ok(rows)
+    /// Clears the unread count, and notes which senders are still to be told.
+    pub fn read(&self, chat: &str) -> Result<()> {
+        let sql = "INSERT OR IGNORE INTO owed SELECT chat, id, sender FROM messages WHERE chat = ?1 AND NOT mine
+                   ORDER BY time DESC, place DESC, id DESC LIMIT coalesce((SELECT min(unread, ?2) FROM chats WHERE jid = ?1), 0)";
+        self.0.execute(sql, params![chat, RECEIPTS])?;
+        self.0.execute("INSERT OR IGNORE INTO owed SELECT jid, '', '' FROM chats WHERE jid = ?1 AND (marked OR unread > ?2)", params![chat, RECEIPTS])?;
+        self.0.execute("UPDATE chats SET unread = 0, marked = 0 WHERE jid = ?1", [chat]).map(drop)
+    }
+
+    /// Read receipts still to be sent, for one chat or all: (chat, sender, id).
+    pub fn owed(&self, chat: Option<&str>) -> Result<Vec<(String, String, String)>> {
+        let mut query = self.0.prepare("SELECT chat, sender, id FROM owed WHERE ?1 IS NULL OR chat = ?1 ORDER BY chat, sender")?;
+        query.query_map([chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+    }
+
+    pub fn told(&self, chat: &str, ids: &[String]) -> Result<()> {
+        ids.iter().try_for_each(|id| self.0.execute("DELETE FROM owed WHERE chat = ?1 AND id = ?2", [chat, id]).map(drop))
     }
 
     pub fn text(&self, chat: &str, id: &str) -> Result<String> {
@@ -619,7 +665,7 @@ impl Store {
                c.archived, c.pinned, c.parent, c.community, c.announce, c.muted > unixepoch(),
                c.marked, EXISTS (SELECT 1 FROM favorites f WHERE f.jid = c.jid)
              FROM chats c LEFT JOIN names n ON n.jid = c.jid
-             LEFT JOIN messages l ON l.chat = c.jid AND l.id = (SELECT id FROM messages m WHERE m.chat = c.jid ORDER BY time DESC LIMIT 1)
+             LEFT JOIN messages l ON l.chat = c.jid AND l.id = (SELECT id FROM messages m WHERE m.chat = c.jid ORDER BY time DESC, place DESC, id DESC LIMIT 1)
              WHERE c.jid != 'status@broadcast' AND (l.id IS NOT NULL OR c.time > 0 OR c.parent IS NOT NULL OR c.community OR c.archived)
              ORDER BY c.pinned DESC, c.time DESC"),
         )?;
@@ -664,7 +710,7 @@ impl Store {
         let mut query = self.0.prepare(
             &format!("SELECT m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, {NAME}, m.kind, m.starred, m.pinned > unixepoch()
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
-             WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4 ORDER BY m.time DESC, m.id DESC LIMIT ?2"),
+             WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4 ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2"),
         )?;
         let mut rows: Vec<Message> = query
             .query_map(params![chat, limit, sender, after], |r| {
@@ -813,10 +859,52 @@ mod tests {
         assert!(s.add(chat, &msg("b", false, 2), true).unwrap());
         assert_eq!(s.chats().unwrap()[0].unread, 2);
         assert_eq!(s.chats().unwrap()[0].last, "b");
-        assert_eq!(s.read(chat).unwrap().len(), 2);
-        assert!(s.read(chat).unwrap().is_empty());
+        s.read(chat).unwrap();
+        s.read(chat).unwrap();
+        assert_eq!((s.chats().unwrap()[0].unread, s.owed(None).unwrap().len()), (0, 2));
+        s.told(chat, &["a".into()]).unwrap();
+        assert_eq!(s.owed(Some(chat)).unwrap(), [(chat.into(), "7@s.whatsapp.net".into(), "b".into())]);
         let newest = s.messages(chat, 1).unwrap();
         assert_eq!((newest.len(), newest[0].id.as_str()), (1, "b"));
+    }
+
+    #[test]
+    fn messages_of_one_second_keep_the_order_they_came_in() {
+        let (s, _) = temp("second");
+        for id in ["m", "z", "a"] {
+            s.add("7@s.whatsapp.net", &msg(id, false, 5), false).unwrap();
+        }
+        assert_eq!(s.messages("7@s.whatsapp.net", 9).unwrap().iter().map(|m| m.id.as_str()).collect::<String>(), "mza");
+        assert_eq!((s.chats().unwrap()[0].last.as_str(), s.outline("7@s.whatsapp.net").unwrap()[0].id.as_str()), ("a", "a"));
+    }
+
+    #[test]
+    fn a_huge_unread_count_sends_few_receipts() {
+        let (s, _) = temp("huge");
+        s.together(|s| (0..500).try_for_each(|i| s.add("1@g.us", &msg(&i.to_string(), false, i), true).map(drop))).unwrap();
+        s.read("1@g.us").unwrap();
+        let owed = s.owed(None).unwrap();
+        assert_eq!((owed.len(), owed.iter().filter(|o| o.2.is_empty()).count()), (RECEIPTS as usize + 1, 1));
+        assert!(owed.iter().any(|o| o.2 == "499") && !owed.iter().any(|o| o.2 == "0"), "the newest ones");
+    }
+
+    #[test]
+    fn another_account_starts_empty_and_the_old_chats_are_kept_aside() {
+        let (s, dir) = temp("accounts");
+        let old = || std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("chats-old-")).collect::<Vec<_>>();
+        s.add("7@s.whatsapp.net", &msg("a", false, 1), true).unwrap();
+        s.set_linked(true).unwrap();
+        s.belongs_to("1", &dir).unwrap();
+        s.set_linked(false).unwrap();
+        s.set_linked(true).unwrap();
+        s.belongs_to("1", &dir).unwrap();
+        assert_eq!((s.chats().unwrap().len(), old().len()), (1, 0), "the same number again");
+        s.belongs_to("2", &dir).unwrap();
+        assert!(s.chats().unwrap().is_empty() && s.linked());
+        let kept: i64 = Connection::open(&old()[0]).unwrap().query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+        s.belongs_to("2", &dir).unwrap();
+        assert_eq!(old().len(), 1);
     }
 
     #[test]
@@ -947,9 +1035,9 @@ mod tests {
         let chat = |jid: &str| s.chats().unwrap().into_iter().find(|c| c.jid == jid);
         s.read(a).unwrap();
         s.mark_unread(a, true).unwrap();
-        assert!(chat(a).unwrap().marked && s.marked(a) && !s.marked(b));
+        assert!(chat(a).unwrap().marked && !chat(b).unwrap().marked);
         s.read(a).unwrap();
-        assert!(!s.marked(a));
+        assert!(!chat(a).unwrap().marked);
 
         s.set_favorites(&[("x@lid".into(), a.into())]).unwrap();
         assert!(chat(a).unwrap().favorite && !chat(b).unwrap().favorite);
@@ -961,9 +1049,12 @@ mod tests {
         s.set_list("1", None).unwrap();
         assert_eq!(s.lists().unwrap().len(), 1);
 
-        s.clear(a, false).unwrap();
+        s.add(a, &msg("late", false, 6), true).unwrap();
+        s.clear(a, true, 5).unwrap();
+        assert_eq!((chat(a).unwrap().unread, s.messages(a, 9).unwrap()[0].id.as_str()), (1, "late"), "one that arrives meanwhile stays");
+        s.clear(a, false, 6).unwrap();
         assert_eq!((chat(a).unwrap().last.as_str(), s.messages(a, 9).unwrap().len()), ("", 0));
-        s.clear(a, true).unwrap();
+        s.clear(a, true, 6).unwrap();
         assert!(chat(a).is_none());
         assert_eq!((chat(b).unwrap().unread, s.messages(b, 9).unwrap().len()), (1, 1));
     }
@@ -995,8 +1086,11 @@ mod tests {
         assert_eq!(s.receipts(c, "b").unwrap(), [("+7".to_string(), Some(10), Some(20))]);
         assert!(s.receipts(c, "a").unwrap().is_empty());
 
-        assert!(!s.revoke(c, "a", false, "8@s.whatsapp.net").unwrap());
-        assert!(s.revoke(c, "a", false, c).unwrap());
+        assert!(!s.revoke(c, "a", false, "8@s.whatsapp.net", false).unwrap());
+        assert!(s.revoke(c, "a", false, c, false).unwrap());
+        s.add(c, &msg("by an admin", false, 1), false).unwrap();
+        assert!(s.revoke(c, "by an admin", false, "8@s.whatsapp.net", true).unwrap());
+        s.delete(c, "by an admin").unwrap();
         let gone = &s.messages(c, 9).unwrap()[0];
         assert_eq!((gone.text.as_str(), gone.kind, gone.reactions.len(), s.media(c, "a")), (DELETED, Kind::Text, 0, None));
         s.delete(c, "b").unwrap();

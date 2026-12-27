@@ -56,6 +56,10 @@ pub const FORWARD: char = '\u{E89C}';
 pub const UNPIN: char = '\u{E77A}';
 pub const STARRED: char = '\u{E735}';
 pub const KEYS: char = '\u{E765}';
+pub const DOCUMENT: char = '\u{E8A5}';
+pub const CAMERA: char = '\u{E722}';
+pub const AUDIO: char = '\u{E7F6}';
+pub const POLL: char = '\u{E8FD}';
 pub const QR: char = '\u{ED14}';
 
 pub fn icon<'a>(code: char, size: f32) -> Text<'a> {

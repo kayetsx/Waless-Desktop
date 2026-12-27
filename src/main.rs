@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe();
     }
     // Two at once would fight over one login.
-    if !settings::demo() && tray::show_running() {
+    if !settings::demo() && (!settings::alone() || tray::show_running()) {
         return Ok(());
     }
     let store = store::Store::open(&settings::data_dir())?;

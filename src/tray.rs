@@ -322,14 +322,46 @@ pub fn copy_picture(p: &Pixels) -> bool {
     }
 }
 
-/// Asks for a photo. Blocks until the picker closes.
-pub fn pick_photo(videos: bool) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let (filter, title) = if videos {
-        ("Photos and videos\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.mp4\0", "Choose a photo or video")
-    } else {
-        ("Photos\0*.jpg;*.jpeg;*.png;*.webp;*.bmp\0", "Choose a photo")
+/// What a file picker shows, and its title.
+pub const PHOTO: (&str, &str) = ("Photos\0*.jpg;*.jpeg;*.png;*.webp;*.bmp\0", "Choose a photo");
+pub const MEDIA: (&str, &str) = ("Photos and videos\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.mp4\0", "Choose a photo or video");
+pub const AUDIO: (&str, &str) = ("Audio\0*.mp3;*.m4a;*.aac;*.amr;*.ogg;*.opus\0", "Choose an audio file");
+pub const ANY: (&str, &str) = ("All files\0*.*\0", "Choose a document");
+
+/// Opens the Camera app of Windows and waits for the first photo or video it saves.
+pub fn camera() -> Option<PathBuf> {
+    let mut place = null_mut();
+    // SAFETY: Windows fills in a zero-ended text, which is read before it is given back.
+    let folder = unsafe {
+        if SHGetKnownFolderPath(&FOLDERID_CameraRoll, 0, null_mut(), &mut place) != 0 {
+            return None;
+        }
+        let text = windows::core::PCWSTR(place).to_hstring();
+        windows::Win32::System::Com::CoTaskMemFree(Some(place.cast()));
+        PathBuf::from(text.to_os_string())
     };
+    let shots = || -> Vec<PathBuf> {
+        let files = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path());
+        files.filter(|f| f.extension().is_some_and(|e| ["jpg", "jpeg", "mp4"].iter().any(|known| e.eq_ignore_ascii_case(known)))).collect()
+    };
+    let before = shots();
+    std::process::Command::new("explorer").arg("microsoft.windows.camera:").spawn().ok()?;
+    // shortcut: only the first one within ten minutes, take several when someone asks.
+    for _ in 0..1200 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Some(new) = shots().into_iter().find(|f| !before.contains(f)) else { continue };
+        // The Camera app keeps a video open until it is complete.
+        let whole = std::fs::metadata(&new).is_ok_and(|m| m.len() > 0) && std::fs::OpenOptions::new().append(true).open(&new).is_ok();
+        if whole {
+            return Some(new);
+        }
+    }
+    None
+}
+
+/// Asks for a photo. Blocks until the picker closes.
+pub fn pick((filter, title): (&str, &str)) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
     let (filter, title) = (wide(filter), wide(title));
     let mut file = vec![0u16; 4096];
     let mut ask = OPENFILENAMEW {
