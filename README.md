@@ -17,21 +17,33 @@
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-5b3fd6" alt="Built with Rust"></a>
   <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest"><img src="https://img.shields.io/badge/Windows-10_%C2%B7_11-24292f" alt="Windows 10 and 11"></a>
   <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest"><img src="https://img.shields.io/github/v/release/kayetsx/Waless-Desktop?label=Release&color=5b3fd6" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-5b3fd6" alt="MIT license"></a>
 </p>
 
-Waless is a WhatsApp client written in Rust with [iced](https://github.com/iced-rs/iced). It links to your phone as a companion device through [whatsapp-rust](https://crates.io/crates/whatsapp-rust). On our test PC it used about 50 MB of memory while waiting in the background with one linked account.
+Waless is a WhatsApp client written in Rust with [iced](https://github.com/iced-rs/iced). It links to your phone as a companion device through [whatsapp-rust](https://crates.io/crates/whatsapp-rust).
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="assets/readme/light.png">
-  <img src="assets/readme/dark.png" alt="Waless with a list of chats and an open group chat: a photo with reactions, a quoted reply, ticks and a private note. All chats are made up.">
-</picture>
+<p align="center">
+  <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest/download/waless-demo.mp4"><img src="assets/readme/demo.gif" alt="A short film of Waless: quick replies, ticks, the Waiting list, blur, themes and the small window. All chats are made up."></a>
+  <br><a href="https://github.com/kayetsx/Waless-Desktop/releases/latest/download/waless-demo.mp4">Watch it in full quality, with music</a>
+</p>
 
 [Features](#what-you-can-do) · [Install](#install) · [Link your phone](#link-your-phone) · [Your data](#your-data) · [Build](#build)
 
 > [!WARNING]
 > Waless is unofficial and is not affiliated with WhatsApp or Meta. WhatsApp may restrict accounts that use unofficial clients. Use it at your own risk.
 
+## Light on memory
+
+<p align="center"><img src="assets/readme/memory.png" alt="Windows Task Manager showing Waless with 27.5 MB of memory and 0% CPU"></p>
+
+Waless used **27.5 MB** in Task Manager on our PC, idle, with one linked account. It uses more while you scroll through chats and photos.
+
 ## What you can do
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/readme/light.png">
+  <img src="assets/readme/dark.png" alt="Waless with a list of chats and an open group chat: a photo with reactions, a quoted reply, ticks and a private note. All chats are made up.">
+</picture>
 
 | Feature | What it does |
 |---|---|
@@ -60,7 +72,7 @@ Not there yet: calls and voice notes. Poll results open only on your phone.
 
 ## Install
 
-1. Download `Waless-setup-0.1.0.exe` from [Releases](https://github.com/kayetsx/Waless-Desktop/releases/latest) and open it. It needs 64-bit Windows 10 or 11, and no administrator.
+1. Download `Waless-setup-0.1.0.exe` from [Releases](https://github.com/kayetsx/Waless-Desktop/releases/latest) and open it. It needs 64-bit Windows 10 or 11, and no administrator. To open Waless later, type `waless` or `whatsapp` in Windows search.
 2. The installer is not signed, so Windows may show a blue warning. Choose **More info > Run anyway** if you trust it.
 
 ## Link your phone
@@ -106,3 +118,5 @@ Run the tests with `cargo test`. To make the installer, install [Inno Setup 6](h
 ## Credits
 
 Waless uses [whatsapp-rust](https://crates.io/crates/whatsapp-rust), [iced](https://github.com/iced-rs/iced) (`vendor/iced_tiny_skia` is a changed copy, under its [MIT license](vendor/iced_tiny_skia/LICENSE)) and the Noto Emoji font, under [its own license](assets/emoji-license.txt). WhatsApp is a trademark of WhatsApp LLC.
+
+Waless itself is under the [MIT License](LICENSE).

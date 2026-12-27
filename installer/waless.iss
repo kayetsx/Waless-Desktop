@@ -27,6 +27,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 OutputDir=..\target\installer
 OutputBaseFilename={#Name}-setup-{#Version}
+; A copy of the icon build.rs makes from src/logo.rs.
+SetupIconFile=waless.ico
 UninstallDisplayIcon={app}\waless.exe
 WizardStyle=modern
 Compression=lzma2
@@ -42,8 +44,13 @@ Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\emoji-license.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\iced_tiny_skia\LICENSE"; DestDir: "{app}"; DestName: "iced-license.txt"; Flags: ignoreversion
 
+[InstallDelete]
+; The Start menu entry of the first installer.
+Type: files; Name: "{autoprograms}\{#Name}.lnk"
+
 [Icons]
-Name: "{autoprograms}\{#Name}"; Filename: "{app}\waless.exe"
+; Windows search looks at this name, so "whatsapp" finds it as well as "waless".
+Name: "{autoprograms}\{#Name} for WhatsApp"; Filename: "{app}\waless.exe"
 Name: "{autodesktop}\{#Name}"; Filename: "{app}\waless.exe"; Tasks: desktop
 
 [Run]
