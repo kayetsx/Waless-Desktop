@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 
 pub const FAILED: i64 = -1;
@@ -220,9 +221,6 @@ const NAME: &str = "CASE WHEN n.source = 2 THEN n.name ELSE '~' || n.name END";
 /// The same as a chat's title: someone I never saved shows as their number, when it is known.
 const TITLE: &str = "CASE WHEN n.source = 2 THEN n.name WHEN n.jid NOT LIKE '%@s.whatsapp.net' THEN '~' || n.name END";
 
-/// Whether `m` has a web address in its text.
-const LINK: &str = "(m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.text LIKE '%www.%' OR m.text LIKE '%wa.me/%')";
-
 /// The most read receipts one opened chat sends. Beyond that the chat as a whole is marked as read:
 /// thousands at once look like a robot.
 const RECEIPTS: u32 = 300;
@@ -235,6 +233,10 @@ impl Store {
         let db = Connection::open(dir.join("chats.db"))?;
         // The window reads while the connection thread writes.
         db.busy_timeout(Duration::from_secs(5))?;
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        // SQLite's own knows only A to Z.
+        db.create_scalar_function("lower", 1, flags, |c| Ok(c.get::<Option<String>>(0)?.map(|text| text.to_lowercase())))?;
+        db.create_scalar_function("linked", 1, flags, |c| Ok(crate::ui::links(&c.get::<String>(0)?).next().is_some()))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -378,7 +380,7 @@ impl Store {
             Find::Files => "(m.kind = 4 OR m.text LIKE '📄 %')",
             Find::Photos => "m.kind = 1",
             Find::Videos => "m.kind = 3",
-            Find::Links => LINK,
+            Find::Links => "linked(m.text)",
         };
         let mut query = self.0.prepare(&format!(
             "SELECT * FROM (
@@ -964,7 +966,7 @@ impl Store {
             &format!("SELECT m.id, m.sender, m.mine, m.text, m.quote, m.time, m.status, {NAME}, m.kind, m.starred, m.pinned > unixepoch()
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
              WHERE m.chat = ?1 AND (?3 IS NULL OR CASE WHEN m.mine THEN m.chat ELSE m.sender END = ?3) AND m.time > ?4
-               AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR {LINK} OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
+               AND (NOT ?5 OR (NOT m.mine AND (m.to_me OR linked(m.text) OR m.text LIKE '📄 %' OR m.text LIKE '📊 %'
                  OR (SELECT count(*) FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.emoji != '') >= 3)))
              ORDER BY m.time DESC, m.place DESC, m.id DESC LIMIT ?2 OFFSET ?6"),
         )?;
@@ -1401,13 +1403,17 @@ mod tests {
         let find = |what, words: &str| s.find(what, words, 9).unwrap().into_iter().map(|f| f.id).collect::<Vec<_>>();
         assert_eq!((find(Find::Files, "invoice"), find(Find::Files, "ANDI"), find(Find::Files, "/01/1970")), (vec!["f".to_string()], vec!["f".into()], vec!["f".into()]));
         assert_eq!((find(Find::Files, "nobody").len(), find(Find::Links, ""), find(Find::Photos, "").len()), (0, vec!["l".to_string()], 0));
+        s.add(c, &Message { id: "m".into(), sender: c.into(), text: "École: tokopedia.com/x".into(), time: 86_400 * 22, ..Default::default() }, false).unwrap();
+        assert_eq!((find(Find::Links, "éCOLE"), find(Find::Links, "")), (vec!["m".to_string()], vec!["m".to_string(), "l".into()]));
+        s.set_name("8@s.whatsapp.net", "Émile", NameSource::Contact).unwrap();
+        assert_eq!(s.contacts("Émile").unwrap().len(), 1);
         for (id, first, place) in [("010", "005", 5), ("199", "194", 5), ("001", "000", 1)] {
             let around = s.around(c, id).unwrap();
             assert_eq!((around[0].id.as_str(), around[place].id.as_str()), (first, id));
             assert!(around.len() <= 50);
         }
         let stats = s.stats().unwrap();
-        assert_eq!((stats.sent, stats.received, stats.people, stats.hours.iter().sum::<u32>()), (100, 102, vec![("Andi".into(), 202)], 202));
+        assert_eq!((stats.sent, stats.received, stats.people, stats.hours.iter().sum::<u32>()), (100, 103, vec![("Andi".into(), 203)], 203));
         assert_eq!(stats.emoji, [("❤️".to_string(), 100), ("👍🏽".to_string(), 100)]);
         assert_eq!(emoji("🇮🇩 x 👨‍👩‍👧 1"), ["🇮🇩", "👨‍👩‍👧"]);
     }

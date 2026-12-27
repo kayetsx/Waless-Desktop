@@ -210,10 +210,10 @@ impl Widget<Msg, Theme, Renderer> for Words<'_> {
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if std::mem::take(&mut state.dragging) => {
-                if state.range().is_none()
-                    && let Some(url) = cursor.position_in(layout.bounds()).and_then(|at| state.link(at))
-                {
-                    shell.publish(Msg::Files(files::Msg::Link(url.into())));
+                if state.range().is_none() {
+                    let url = cursor.position_in(layout.bounds()).and_then(|at| state.link(at));
+                    // As beside the messages, a plain click goes on writing.
+                    shell.publish(url.map_or(Msg::Write, |url| Msg::Files(files::Msg::Link(url.into()))));
                 }
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. })

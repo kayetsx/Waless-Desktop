@@ -219,6 +219,12 @@ unsafe fn menu(window: HWND) {
     }
 }
 
+/// Opens a web address in the browser. `explorer` drops addresses with = in them and cuts others at a comma.
+pub fn browse(url: &str) -> bool {
+    // SAFETY: both texts are zero-ended and live until the call returns.
+    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
+}
+
 /// Asks where to save a file. Blocks until the dialog closes.
 pub fn pick_place(name: &str, ending: &str) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;

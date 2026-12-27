@@ -127,6 +127,7 @@ fn show(app: &mut App) -> Task<super::Msg> {
     let Some(story) = &mut app.story else { return Task::none() };
     (story.elapsed, story.length, story.ready, story.paused) = (0, STAY, story.item().kind == Kind::Text, false);
     (story.photo, story.player, story.notice) = (None, None, "");
+    story.reply.clear(); // it was for the one before
     let small = app.store.media(store::STATUS, &story.item().id).and_then(|m| wa::thumbnail(&m));
     // So few pixels that stretching them over the window is the blur.
     story.backdrop = small.and_then(|jpeg| media::decode(&jpeg, 12)).map(handle);
@@ -348,4 +349,29 @@ pub fn view<'a>(app: &'a App, story: &'a Story) -> Element<'a, super::Msg> {
         layers = layers.push(image(back.clone()).width(Fill).height(Fill).content_fit(ContentFit::Fill).filter_method(FilterMethod::Linear));
     }
     opaque(layers.push(page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_does_not_move_to_the_next_status() {
+        let dir = std::env::temp_dir().join(format!("waless-story-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = store::Store::open(&dir).unwrap();
+        let (jid, now) = ("7@s.whatsapp.net", jiff::Timestamp::now().as_second());
+        for (id, time) in [("a", now - 9), ("b", now - 5)] {
+            store.add(store::STATUS, &Message { id: id.into(), sender: jid.into(), text: id.into(), time, ..Default::default() }, false).unwrap();
+        }
+        let mut app = super::super::new(0, store, Default::default());
+        let poster = app.store.posters(now).unwrap().remove(0);
+        let _ = open(&mut app, poster);
+        let _ = update(&mut app, Msg::Reply("nice".into()));
+        assert_eq!((app.story.as_ref().unwrap().at, app.story.as_ref().unwrap().reply.as_str()), (0, "nice"));
+        let _ = update(&mut app, Msg::Step(1));
+        assert_eq!((app.story.as_ref().unwrap().at, app.story.as_ref().unwrap().reply.as_str()), (1, ""));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

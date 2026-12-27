@@ -52,7 +52,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Inner> {
             }
             // Checked again: only a web address may ever reach Windows.
             let url = if address(&url).is_none() { format!("https://{url}") } else { url };
-            if link(&url) == Some(&url) && std::process::Command::new("explorer").arg(&url).spawn().is_err() {
+            if link(&url) == Some(&url) && !crate::tray::browse(&url) {
                 app.notice = "Could not open the link.".into();
             }
             return Task::none();
@@ -72,12 +72,17 @@ const ENDS: [&str; 30] = [
     "my", "sg", "au",
 ];
 
+/// Those that are words too: "later.my phone" only misses a space.
+const WORDS: [&str; 12] = ["id", "me", "my", "be", "us", "link", "shop", "site", "store", "online", "info", "app"];
+
 /// Whether this starts with the name of a website, such as `wa.me/62812`.
 fn website(word: &str) -> bool {
     let host = word.split(['/', '?', '#', ':']).next().unwrap_or_default().to_ascii_lowercase();
     let parts: Vec<_> = host.split('.').collect();
     let valid = parts.len() > 1 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    valid && (ENDS.contains(&parts[parts.len() - 1]) || (parts.len() > 2 && parts[0] == "www"))
+    let end = parts[parts.len() - 1];
+    let sure = parts.len() > 2 || word.contains('/') || !WORDS.contains(&end);
+    valid && ((ENDS.contains(&end) && sure) || (parts.len() > 2 && parts[0] == "www"))
 }
 
 /// What comes after https:// or http://, if this starts with it.
@@ -197,7 +202,8 @@ mod tests {
         assert_eq!(all("wa.me/62812 Wa.me/62812. Https://A.example *https://b.example* tokopedia.co.id/x?y=1"), ["wa.me/62812", "Wa.me/62812", "Https://A.example", "https://b.example", "tokopedia.co.id/x?y=1"]);
         // The last sign can belong to the address.
         assert_eq!(all("https://en.example/Rust_(language) (https://youtu.be/abc_) https://youtu.be/abc_"), ["https://en.example/Rust_(language)", "https://youtu.be/abc_", "https://youtu.be/abc_"]);
-        for bad in ["me@gmail.com", "main.rs", "3.5", "oke...id", ".com", "https://.", "awww.", "www.", "no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
+        assert_eq!(all("tokopedia.com gojek.id/x shop.co.id"), ["tokopedia.com", "gojek.id/x", "shop.co.id"]);
+        for bad in ["later.my phone", "Call.Me", "sudah.id", "me@gmail.com", "main.rs", "3.5", "oke...id", ".com", "https://.", "awww.", "www.", "no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
             assert_eq!(link(bad), None, "{bad}");
         }
     }

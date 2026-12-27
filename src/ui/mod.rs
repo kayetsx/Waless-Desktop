@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod attach;
 mod files;
+pub use files::links;
 mod focus;
 mod icon;
 mod keys;
@@ -572,6 +573,16 @@ impl App {
             *open = fresh.clone();
         }
         (self.note, self.chat_look) = self.store.extras(&open.jid);
+        // New messages do not push out the oldest one: every line would move, and what is selected would be lost.
+        // shortcut: up to 500 messages, tie the lines to their messages if someone keeps a busy group open that long.
+        if let Some(last) = self.messages.last().filter(|_| self.at.is_none() && !self.catching)
+            && self.messages.len() as u32 == self.limit
+            && self.limit < 500
+            && let Ok(now) = self.store.messages(&open.jid, self.limit)
+            && let Some(at) = now.iter().position(|m| m.id == last.id)
+        {
+            self.limit += (now.len() - 1 - at) as u32;
+        }
         self.messages = match self.missed.get(&open.jid).filter(|_| self.catching) {
             _ if let Some(at) = &self.at => self.store.around(&open.jid, at),
             Some(since) => self.store.catch_up(&open.jid, *since, self.limit),
@@ -963,12 +974,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Create => {
             if let Some(name) = app.naming.as_ref().map(|n| n.trim().to_string())
                 && !name.is_empty()
+                && app.ask(Order::Community(name))
             {
-                let sent = app.order(Order::Community(name));
-                app.notice = if sent { String::new() } else { "Not connected. Try again when Waless is online.".into() };
-                if sent {
-                    app.naming = None;
-                }
+                app.naming = None;
             }
         }
         Msg::Need { pic, fetch } => return app.need(pic, fetch),
@@ -1979,9 +1987,9 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     header = header.push(if mini { icon_button(icon::FULL, "Normal window", false, c, Position::Bottom, Msg::Mini(false)) } else { icon_button(icon::MINI, "Small window on top", false, c, Position::Bottom, Msg::Mini(true)) });
 
     let mut lines = column![].spacing(6).padding([12, 24]);
-    if app.messages.len() as u32 == app.limit && app.at.is_none() {
-        lines = lines.push(container(pill("Show older messages", false, c, Msg::Older)).center_x(Fill));
-    }
+    // Something always stands here, so the messages keep their places.
+    let older = app.messages.len() as u32 == app.limit && app.at.is_none();
+    lines = lines.push(container(older.then(|| pill("Show older messages", false, c, Msg::Older))).center_x(Fill));
     let mut before: Option<(&Message, String)> = None;
     for m in &app.messages {
         let today = day(m.time);
@@ -2264,6 +2272,8 @@ mod tests {
         /// What was copied, and the web address that would have opened.
         copied: Board,
         opened: Option<String>,
+        /// Whether the cursor would have gone to the message box.
+        wrote: bool,
     }
 
     #[derive(Default)]
@@ -2293,7 +2303,7 @@ mod tests {
         app.link = Link::Online;
         app.reload();
         let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(Font::with_name("Segoe UI"), 16.0.into(), None)).unwrap();
-        (Hand { renderer, cache: Some(Default::default()), shown: 0, name, dir, copied: Board::default(), opened: None }, app)
+        (Hand { renderer, cache: Some(Default::default()), shown: 0, name, dir, copied: Board::default(), opened: None, wrote: false }, app)
     }
 
     impl Hand {
@@ -2311,6 +2321,7 @@ mod tests {
                     match message {
                         // Not in a real browser.
                         Msg::Files(files::Msg::Link(url)) => self.opened = Some(url),
+                        Msg::Write => self.wrote = true,
                         message => drop(update(app, message)),
                     }
                 }
@@ -2393,6 +2404,9 @@ mod tests {
         assert_eq!((hand.copied.0.as_str(), &hand.opened), (words, &None), "a drag over a link does not open it");
         hand.act(&mut app, at(720.0), &[press.clone(), release.clone()]);
         assert_eq!(hand.opened.take().as_deref(), Some("https://example.com/page"));
+        assert!(!hand.wrote);
+        hand.act(&mut app, at(642.0), &[press.clone(), release.clone()]);
+        assert!(hand.wrote, "a click on words goes on writing");
         hand.act(&mut app, at(642.0), std::slice::from_ref(&press));
         hand.act(&mut app, at(1100.0), std::slice::from_ref(&release));
         // A link to a number opens the chat here, not the browser.
@@ -2408,10 +2422,25 @@ mod tests {
         assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|order| matches!(order, Order::Send { chat, .. } if chat == "6281234567890@s.whatsapp.net")));
         app.orders = None;
         let _ = update(&mut app, Msg::Goto(jid.into(), None));
-        hand.act(&mut app, Point::new(1200.0, 300.0), &[press, release]);
+        hand.act(&mut app, Point::new(1200.0, 300.0), &[press.clone(), release.clone()]);
         hand.copied.0.clear();
         hand.act(&mut app, at(720.0), &copy);
         assert_eq!(hand.copied.0, "", "a click elsewhere ends the selection");
+
+        // In a chat with more messages than are loaded, a new one does not end the selection.
+        for i in 0..60 {
+            app.store.add("55@s.whatsapp.net", &Message { id: format!("{i:02}"), sender: "55@s.whatsapp.net".into(), text: "some words".into(), time: now - 100 + i, ..Default::default() }, false).unwrap();
+        }
+        app.reload();
+        let _ = update(&mut app, Msg::Goto("55@s.whatsapp.net".into(), None));
+        hand.act(&mut app, at(642.0), std::slice::from_ref(&press));
+        hand.act(&mut app, at(1100.0), std::slice::from_ref(&release));
+        hand.act(&mut app, at(1100.0), &copy);
+        assert_eq!(std::mem::take(&mut hand.copied.0), "some words");
+        app.store.add("55@s.whatsapp.net", &Message { id: "new".into(), sender: "55@s.whatsapp.net".into(), text: "another".into(), time: now, ..Default::default() }, false).unwrap();
+        app.reload();
+        hand.act(&mut app, at(1100.0), &copy);
+        assert_eq!((std::mem::take(&mut hand.copied.0).as_str(), app.messages.len()), ("some words", 51));
 
         let long = "https://github.com/kayetsx/Waless-Desktop/releases/download/v0.1.1/Waless-setup-0.1.1.exe";
         app.store.add("1@g.us", &Message { id: "mine".into(), mine: true, text: format!("{long}\nPlease try it"), time: now, status: store::SENT, ..Default::default() }, false).unwrap();
