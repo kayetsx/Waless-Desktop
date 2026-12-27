@@ -1,5 +1,9 @@
 ; Builds waless-setup.exe: ISCC installer\waless.iss, after cargo build --release.
-#define Version GetStringFileInfo("..\target\release\waless.exe", "ProductVersion")
+; A public build lies elsewhere: ISCC /DExe=..\target\public\release\waless.exe
+#ifndef Exe
+  #define Exe "..\target\release\waless.exe"
+#endif
+#define Version GetStringFileInfo(Exe, "ProductVersion")
 ; Other names let a test run beside the real Waless: ISCC /DName=... /DTray=... /DId=...
 #ifndef Name
   #define Name "Waless"
@@ -12,7 +16,7 @@ AppId={#Id}
 AppName={#Name}
 AppVersion={#Version}
 AppPublisher=Kaye
-AppPublisherURL=https://github.com/kayetsx/waless
+AppPublisherURL=https://github.com/kayetsx/Waless-Desktop
 ; For this user only, so Windows does not ask for an administrator.
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#Name}
@@ -34,7 +38,7 @@ CloseApplications=no
 Name: desktop; Description: "Put an icon on the desktop"
 
 [Files]
-Source: "..\target\release\waless.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\emoji-license.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\iced_tiny_skia\LICENSE"; DestDir: "{app}"; DestName: "iced-license.txt"; Flags: ignoreversion
 

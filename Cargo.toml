@@ -30,7 +30,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 iced_runtime = "0.14"
 
 [profile.release]
-lto = "off" # quicker builds; turn on for a public release
+lto = "off" # quicker builds; a public build sets CARGO_PROFILE_RELEASE_LTO=thin
 strip = true
 
 # iced's CPU renderer with a few changes marked WALESS: it repainted whole backgrounds for

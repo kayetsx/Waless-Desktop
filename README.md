@@ -1,72 +1,108 @@
-# Waless
+<p align="center">
+  <img src="assets/readme/logo.svg" alt="Waless logo" width="88" height="88">
+</p>
 
-![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
-![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)
-![UI: iced](https://img.shields.io/badge/UI-iced%200.14-3645FF)
-![Status: early](https://img.shields.io/badge/status-early-yellow)
+<h1 align="center">Waless</h1>
 
-A light, native Windows client for your own WhatsApp chats, written in Rust. No browser inside, low RAM use, and themes you can change.
+<p align="center"><strong>Your WhatsApp chats, light and in your own colors.</strong><br>A native Windows app, with no browser inside.</p>
+
+<p align="center">
+  <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest"><strong>Download</strong></a> ·
+  <a href="#link-your-phone">Link your phone</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="https://github.com/kayetsx/Waless-Desktop/issues">Report a problem</a>
+</p>
+
+<p align="center">
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-5b3fd6" alt="Built with Rust"></a>
+  <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest"><img src="https://img.shields.io/badge/Windows-10_%C2%B7_11-24292f" alt="Windows 10 and 11"></a>
+  <a href="https://github.com/kayetsx/Waless-Desktop/releases/latest"><img src="https://img.shields.io/github/v/release/kayetsx/Waless-Desktop?label=Release&color=5b3fd6" alt="Latest release"></a>
+</p>
+
+Waless is a WhatsApp client written in Rust with [iced](https://github.com/iced-rs/iced). It links to your phone as a companion device through [whatsapp-rust](https://crates.io/crates/whatsapp-rust). On our test PC it used about 50 MB of memory while waiting in the background with one linked account.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/readme/light.png">
+  <img src="assets/readme/dark.png" alt="Waless with a list of chats and an open group chat: a photo with reactions, a quoted reply, ticks and a private note. All chats are made up.">
+</picture>
+
+[Features](#what-you-can-do) · [Install](#install) · [Link your phone](#link-your-phone) · [Your data](#your-data) · [Build](#build)
 
 > [!WARNING]
-> Waless is unofficial and is not affiliated with WhatsApp or Meta. It uses an unofficial library, and WhatsApp may restrict accounts that use unofficial clients. Use it at your own risk.
+> Waless is unofficial and is not affiliated with WhatsApp or Meta. WhatsApp may restrict accounts that use unofficial clients. Use it at your own risk.
 
-## Features
+## What you can do
 
-- **Chats:** direct chats, groups, communities, archive, pins, favorites and lists
-- **Messages:** replies, reactions, forwarding, stars, pins, edits and deletes
-- **Media:** photos, videos, moving stickers and GIFs (GIF search needs your own free GIPHY key)
-- **Attach:** documents, audio, contacts and polls
-- **Status:** view and post
-- **Waiting:** see who still needs an answer from you, and who has not answered you
-- **Catch-up:** in a busy group, show only mentions, answers to you, links, files, polls and popular messages
-- **Accounts:** several WhatsApp accounts side by side, each with its own chats and connection
-- **Ticks:** a clock while a message waits, one tick when sent, two when delivered, two blue ones when read (in a group: by everyone)
-- **Reminders and notes:** be reminded of a message, and keep private notes on a chat
-- **Finder:** files, photos, videos and links of all chats, by name, person or date
-- **Focus and blur:** only Favorites notify you for an hour or two; one shortcut hides names and messages
-- **Small window:** one chat on top of your other programs
-- **Quick replies and statistics:** saved texts behind `/name`, and counts made only on your PC
-- **Themes:** Light, Dark, Midnight and Forest, or your own colors, also per account or chat
-- **Windows:** tray icon, notifications and keyboard shortcuts
+| Feature | What it does |
+|---|---|
+| **Messages** | Send text, replies, edits, reactions, forwards, photos, videos, files, contacts, polls, stickers and GIFs. Star and pin messages. |
+| **Ticks** | A clock while a message waits, one tick when sent, two when delivered, two blue ones when read. In a group: when everyone has read it. |
+| **Your chats** | Direct chats, groups, communities, status, archive, pins, favorites and lists. |
+| **Several accounts** | Link more than one WhatsApp account, and see the new messages of all of them in one list. |
+| **Themes** | Light, Dark, Midnight, Forest or your own colors, also for one account or one chat. |
+| **On your desktop** | Stay in the tray with notifications, use keyboard shortcuts, or keep one chat in a small window on top. |
 
-Calls and voice notes are not supported, and poll results open only on your phone.
+### Extra tools
+
+| Feature | What it does |
+|---|---|
+| **Waiting** | Shows who still needs an answer from you, and who has not answered you. |
+| **Catch-up** | In a busy group, shows only mentions, answers to you, links, files, polls and popular messages. |
+| **Reminders** | Brings a message back in an hour, tonight or tomorrow, while Waless is running. |
+| **Private notes** | Keeps a note at the top of a chat. It is never sent. |
+| **Finder** | Finds files, photos, videos and links in all chats, by name, person or date. |
+| **Focus mode** | Lets only your favorites notify you for an hour or two, then shows what you missed. |
+| **Blur** | Hides names and messages until you point at them. |
+| **Quick replies** | Type `/address` to fill in a saved text. You still press Send. |
+| **Statistics** | Who you talk to most, your busiest hours and emoji, counted only on your PC. |
+
+Not there yet: calls and voice notes. Poll results open only on your phone.
+
+## Install
+
+1. Download `Waless-setup-0.1.0.exe` from [Releases](https://github.com/kayetsx/Waless-Desktop/releases/latest) and open it. It needs 64-bit Windows 10 or 11, and no administrator.
+2. The installer is not signed, so Windows may show a blue warning. Choose **More info > Run anyway** if you trust it.
+
+## Link your phone
+
+1. Open Waless. It shows a QR code.
+2. On your phone, open **WhatsApp > Linked devices > Link a device** and scan the code. Or choose **Use a phone number instead** in Waless and type the code it shows on your phone.
+3. Your recent chats arrive from the phone.
+
+To add another account, open **Settings > Account > Add another account**.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| `Esc` | Close the chat, menu or photo |
+| `Ctrl+V` | Paste a photo or video |
+| `Alt+A` | Attach a photo or video |
+| `Alt+K` | Search |
+| `Alt+R` | Reply to the last message |
+| `Ctrl+Alt+F` | Find files, photos and links |
+| `Ctrl+Alt+B` | Blur names and messages |
+
+The full list is in Settings.
+
+## Your data
+
+Chats, settings and the login are stored on your PC in `%LOCALAPPDATA%\Waless`; further accounts have a folder of their own in it (`account-1`, `account-2`, ...). They are not encrypted by Waless, so do not share that folder. GIF search is off until you enter your own free GIPHY key; then your searches go to GIPHY.
 
 ## Build
 
 You need [Rust](https://rustup.rs) and [MinGW-w64](https://www.mingw-w64.org) with `gcc` and `windres` on your `PATH`. `rust-toolchain.toml` picks the right Rust toolchain.
 
 ```sh
-git clone https://github.com/kayetsx/waless.git
-cd waless
+git clone https://github.com/kayetsx/Waless-Desktop.git
+cd Waless-Desktop
 cargo build --release
 ```
 
-Then run `target\release\waless.exe`. On your phone, open **WhatsApp > Linked devices > Link a device** and scan the QR code. Or choose **Use a phone number instead** in Waless and type the code it shows on your phone.
+Then run `target\release\waless.exe`. To look around without a WhatsApp account, add `--demo`.
 
-To add another account, open **Settings > Account > Add another account**.
-
-Run the tests with `cargo test`.
-
-To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC installer\waless.iss` after the release build. The result is in `target\installer`.
-
-## Your data
-
-Chats, settings and the login are stored on your PC in `%LOCALAPPDATA%\Waless`; further accounts have a folder of their own in it (`account-1`, `account-2`, ...). They are not encrypted by Waless, so do not share that folder. GIF searches are sent to GIPHY.
-
-## Shortcuts
-
-| Keys | Action |
-|------|--------|
-| `Esc` | Close the chat, menu or photo |
-| `Ctrl+V` | Paste a photo or video |
-| `Alt+A` | Attach a photo or video |
-| `Alt+K` | Search |
-| `Alt+R` | Reply to the last message |
-
-The full list is in Settings.
+Run the tests with `cargo test`. To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC installer\waless.iss` after the release build. The result is in `target\installer`.
 
 ## Credits
 
-- [whatsapp-rust](https://crates.io/crates/whatsapp-rust): the WhatsApp connection
-- [iced](https://github.com/iced-rs/iced): the window. `vendor/iced_tiny_skia` is a changed copy, under its [MIT license](vendor/iced_tiny_skia/LICENSE)
-- Noto Emoji: the emoji font, under [its own license](assets/emoji-license.txt)
+Waless uses [whatsapp-rust](https://crates.io/crates/whatsapp-rust), [iced](https://github.com/iced-rs/iced) (`vendor/iced_tiny_skia` is a changed copy, under its [MIT license](vendor/iced_tiny_skia/LICENSE)) and the Noto Emoji font, under [its own license](assets/emoji-license.txt). WhatsApp is a trademark of WhatsApp LLC.
