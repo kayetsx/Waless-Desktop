@@ -9,7 +9,7 @@ use iced::{Center, Element, Fill, Point, Size, Task};
 use super::icon::{self, icon, labeled};
 use super::menu::{PRESSED, WIDTH, card, entry, line, over};
 use super::smooth::smooth;
-use super::{App, avatar, focus, veil::veil, day, local, one_line, row_style, stickers};
+use super::{App, avatar, focus, veil::veil, day, local, one_line, row_style, stickers, ticks};
 use crate::media::{self, Cached, Pic};
 use crate::store::{self, Chat, Kind, Message};
 use crate::theme::Colors;
@@ -29,7 +29,7 @@ pub struct Menu {
     /// Its photo, sticker or video, when it is on this PC.
     file: Option<PathBuf>,
     /// Who got it and who read it: (name, delivered, read).
-    receipts: Vec<(String, Option<i64>, Option<i64>)>,
+    receipts: Vec<store::Receipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -278,27 +278,49 @@ pub fn view<'a>(app: &'a App, menu: &'a Menu, window: Size, c: Colors) -> Elemen
         }
         Page::Info => {
             let at = |time: i64| format!("{} {}", day(time), local(time, "%H:%M"));
-            let fact = |name: String, value: String| row![text(name).size(13).width(Fill), text(value).size(13)].spacing(12).padding([4, 12]).into();
-            let mut rows: Vec<Element<Msg>> = vec![fact(if m.mine { "Sent" } else { "Received" }.into(), at(m.time))];
-            for (name, delivered, read) in &menu.receipts {
-                rows.push(match (read, delivered) {
-                    (Some(time), _) => fact(format!("Read by {name}"), at(*time)),
-                    (_, Some(time)) => fact(format!("Delivered to {name}"), at(*time)),
-                    _ => continue,
-                });
-            }
+            let soft = c.text.scale_alpha(0.7);
+            let head = |mark: Option<Element<'a, super::Msg>>, name: String, value: String| -> Element<'a, super::Msg> {
+                row![mark, text(name).size(13).color(soft).width(Fill), text(value).size(12).color(soft)].spacing(8).align_y(Center).padding(iced::Padding::from([4, 12]).top(12)).into()
+            };
+            let person = |jid: &str, name: &str, value: Element<'a, super::Msg>| -> Element<'a, super::Msg> {
+                let line = row![avatar(app, jid, name, 32, c), one_line(name.to_string(), 14.0), value].spacing(12).align_y(Center);
+                veil(app.settings.blur, c.text, container(line).padding([5, 12]).width(Fill))
+            };
+            let mark = |status| Some(ticks(status, soft, c.panel));
+            let mut rows = Vec::new();
+            let mut section = |status, name: &str, people: Vec<(&store::Receipt, i64)>| {
+                // In a direct chat there is only one other person, so the time is enough.
+                if let ([(_, time)], false) = (people.as_slice(), menu.chat.ends_with("@g.us")) {
+                    rows.push(head(mark(status), name.into(), at(*time)));
+                } else if !people.is_empty() {
+                    rows.push(head(mark(status), format!("{name} {}", if status == store::READ { "by" } else { "to" }), people.len().to_string()));
+                    rows.extend(people.into_iter().map(|((jid, name, ..), time)| person(jid, name, text(at(time)).size(12).color(soft).into())));
+                }
+            };
+            let group = menu.chat.ends_with("@g.us");
+            section(store::READ, "Read", menu.receipts.iter().filter_map(|r| Some((r, r.3?))).collect());
+            // In a group everyone is listed once, under the furthest the message got.
+            section(store::DELIVERED, "Delivered", menu.receipts.iter().filter(|r| !group || r.3.is_none()).filter_map(|r| Some((r, r.2?))).collect());
             if m.mine && menu.receipts.is_empty() {
                 let words = match m.status {
-                    store::READ => "Read. The time was not kept for this message.",
-                    store::DELIVERED => "Delivered. The time was not kept for this message.",
+                    store::READ => "Read. The time was not kept.",
+                    store::DELIVERED => "Delivered. The time was not kept.",
                     _ => "Not delivered yet.",
                 };
-                rows.push(container(text(words).size(13)).padding([4, 12]).into());
+                rows.push(head(None, words.into(), String::new()));
             }
-            rows.extend(m.reactions.iter().map(|r| fact(if r.sender.is_empty() { "You".into() } else { r.sender.clone() }, r.emoji.clone())));
-            let height = (rows.len() as f32 * 28.0).min(300.0) + 70.0;
-            let list = scrollable(column(rows)).height(iced::Shrink);
-            (card(vec![back(), line(c), container(list).max_height(300).into()], 330.0, c), height)
+            rows.push(head(if m.mine { mark(store::SENT) } else { None }, if m.mine { "Sent" } else { "Received" }.into(), at(m.time)));
+            if !m.reactions.is_empty() {
+                rows.push(head(None, "Reactions".into(), m.reactions.len().to_string()));
+                rows.extend(m.reactions.iter().map(|r| {
+                    let name = if r.sender.is_empty() { "You" } else { r.sender.as_str() };
+                    row![one_line(name.to_string(), 14.0), text(&r.emoji).size(18)].spacing(12).align_y(Center).padding([4, 12]).into()
+                }));
+            }
+            let height = (rows.len() as f32 * 42.0).min(400.0) + 66.0;
+            let list = container(smooth(scrollable(column(rows).padding(iced::Padding::ZERO.right(6).bottom(4))).height(iced::Shrink))).max_height(400);
+            let body = vec![Element::from(back()).map(super::Msg::Actions), line(c), list.into()];
+            return over(card(body, 360.0, c), super::Msg::Actions(Msg::Close), menu.at, Size::new(360.0, height), window);
         }
     };
     let quick = live && matches!(menu.page, Page::Main | Page::React);

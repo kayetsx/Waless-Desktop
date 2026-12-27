@@ -11,19 +11,11 @@ use crate::theme::Colors;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Written anew for every version.
-const NEWS: [(char, &str, &str); 12] = [
-    (icon::PERSON, "Several accounts", "Add another WhatsApp account in Settings, under Account. All of them stay connected, and you switch at the bottom left."),
-    (icon::PHONE, "Link with a phone number", "No camera needed: type your number here, then type the code on your phone."),
-    (icon::INBOX, "All accounts in one list", "With more than one account, one list shows every chat with new messages."),
-    (icon::BELL, "Remind me", "Right-click a message and pick a time. Reminders are listed under Waiting, and need Waless to be running."),
-    (icon::NOTE, "Notes and colors for a chat", "Right-click a chat to write a note only you can see, or to give it its own theme. An account can have its own theme too, in Settings."),
-    (icon::MOON, "Focus and blur", "Focus mode lets only Favorites notify you. The eye hides names and messages until you point at them."),
-    (icon::FOLDER, "Find files", "Files, photos, videos and links of all chats, by name, person or date. Settings also has quick replies and chat statistics."),
-    (icon::WAITING, "Waiting for me", "The Waiting filter shows who still needs an answer from you, and who has not answered you. Right-click a chat and choose No answer needed to take it out."),
-    (icon::CATCH_UP, "Group catch-up", "A busy group offers to show only messages that mention or answer you, have a link, a file or a poll, or got 3 or more reactions."),
-    (icon::PLUS, "Attach menu", "Send documents, photos, videos, audio, contacts and polls, or take a photo with the Camera app."),
-    (icon::DOCUMENT, "Open files", "Documents, audio and voice messages that arrive from now on open right from the chat. Windows treats them as downloads."),
-    (icon::KEYS, "Easier typing", "Open a chat and start typing. What could not be sent comes back to the message box."),
+const NEWS: [(char, &str, &str); 4] = [
+    (icon::COPY, "Select text", "Drag over a message to select a part of it, or double-click a word. Ctrl+C copies it."),
+    (icon::GLOBE, "Open links", "A click on a web address in a message opens it in your browser."),
+    (icon::INFO, "Clearer message info", "Who has read a message and who only got it are now two lists, with photos and times."),
+    (icon::SEARCH, "Found by Windows search", "Type whatsapp or waless in the Start menu to open Waless."),
 ];
 
 pub fn view<'a>(c: Colors) -> Element<'a, Msg> {

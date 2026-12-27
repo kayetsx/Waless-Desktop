@@ -82,6 +82,9 @@ pub struct Reminder {
     pub told: bool,
 }
 
+/// A person, their name, and when they got and read a message.
+pub type Receipt = (String, String, Option<i64>, Option<i64>);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Find {
     Files,
@@ -721,13 +724,16 @@ impl Store {
         self.raise_status(chat, id, status)
     }
 
-    /// Who got and who read a message: (name, delivered, read).
-    pub fn receipts(&self, chat: &str, id: &str) -> Result<Vec<(String, Option<i64>, Option<i64>)>> {
+    /// Who got and who read a message: (jid, name, delivered, read).
+    pub fn receipts(&self, chat: &str, id: &str) -> Result<Vec<Receipt>> {
         let mut query = self.0.prepare(
             &format!("SELECT r.jid, {NAME}, r.delivered, r.read FROM receipts r LEFT JOIN names n ON n.jid = r.jid
              WHERE r.chat = ?1 AND r.id = ?2 ORDER BY r.read IS NULL, r.read, r.delivered"),
         )?;
-        query.query_map([chat, id], |r| Ok((r.get::<_, Option<String>>(1)?.unwrap_or(number(&r.get::<_, String>(0)?)), r.get(2)?, r.get(3)?)))?.collect()
+        query.query_map([chat, id], |r| {
+            let jid: String = r.get(0)?;
+            Ok((jid.clone(), r.get::<_, Option<String>>(1)?.unwrap_or(number(&jid)), r.get(2)?, r.get(3)?))
+        })?.collect()
     }
 
     /// The ids of messages that may have a picture on disk.
@@ -1442,7 +1448,7 @@ mod tests {
         s.receipt(c, "b", c, false, 10).unwrap();
         s.receipt(c, "b", c, true, 20).unwrap();
         s.receipt(c, "a", c, true, 20).unwrap(); // not mine
-        assert_eq!(s.receipts(c, "b").unwrap(), [("+7".to_string(), Some(10), Some(20))]);
+        assert_eq!(s.receipts(c, "b").unwrap(), [(c.to_string(), "+7".to_string(), Some(10), Some(20))]);
         assert!(s.receipts(c, "a").unwrap().is_empty());
 
         assert!(!s.revoke(c, "a", false, "8@s.whatsapp.net", false).unwrap());

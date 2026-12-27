@@ -47,7 +47,7 @@ Waless used **27.5 MB** in Task Manager on our PC, idle, with one linked account
 
 | Feature | What it does |
 |---|---|
-| **Messages** | Send text, replies, edits, reactions, forwards, photos, videos, files, contacts, polls, stickers and GIFs. Star and pin messages. |
+| **Messages** | Select and copy text, open links, and send text, replies, edits, reactions, forwards, photos, videos, files, contacts, polls, stickers and GIFs. Star and pin messages. |
 | **Ticks** | A clock while a message waits, one tick when sent, two when delivered, two blue ones when read. In a group: when everyone has read it. |
 | **Your chats** | Direct chats, groups, communities, status, archive, pins, favorites and lists. |
 | **Several accounts** | Link more than one WhatsApp account, and see the new messages of all of them in one list. |
@@ -72,7 +72,7 @@ Not there yet: calls and voice notes. Poll results open only on your phone.
 
 ## Install
 
-1. Download `Waless-setup-0.1.0.exe` from [Releases](https://github.com/kayetsx/Waless-Desktop/releases/latest) and open it. It needs 64-bit Windows 10 or 11, and no administrator. To open Waless later, type `waless` or `whatsapp` in Windows search.
+1. Download the newest `Waless-setup` file from [Releases](https://github.com/kayetsx/Waless-Desktop/releases/latest) and open it. It needs 64-bit Windows 10 or 11, and no administrator. To open Waless later, type `waless` or `whatsapp` in Windows search.
 2. The installer is not signed, so Windows may show a blue warning. Choose **More info > Run anyway** if you trust it.
 
 ## Link your phone

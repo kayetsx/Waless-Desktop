@@ -41,6 +41,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Inner> {
         Msg::More => app.files.limit += STEP,
         Msg::Link(url) => {
             // Checked again: only a web address may ever reach Windows.
+            let url = if url.starts_with("www.") { format!("https://{url}") } else { url };
             if link(&url) == Some(&url) && std::process::Command::new("explorer").arg(&url).spawn().is_err() {
                 app.notice = "Could not open the link.".into();
             }
@@ -55,13 +56,19 @@ pub fn search(app: &mut App) {
     app.files.found = app.store.find(app.files.find, &app.files.words, app.files.limit).unwrap_or_default();
 }
 
+/// Where the web addresses are in a text.
+pub fn links(words: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    words.split_whitespace().filter_map(move |word| {
+        let at = word.find("https://").or_else(|| word.find("http://")).or_else(|| word.trim_start_matches(['(', '"', '\'', '<']).starts_with("www.").then(|| word.find("www."))?)?;
+        let from = word.as_ptr() as usize - words.as_ptr() as usize + at;
+        let word = word[at..].trim_end_matches(['.', ',', ':', ')', '"', '\'', '!', '?', ';', '>', '*', '_']);
+        (word.len() > 10 && !word.contains(['"', '\\'])).then(|| from..from + word.len())
+    })
+}
+
 /// The first web address in a text.
 fn link(words: &str) -> Option<&str> {
-    let word = words.split_whitespace().find_map(|word| {
-        let at = word.find("https://").or_else(|| word.find("http://"))?;
-        Some(word[at..].trim_end_matches(['.', ',', ')', '"', '\'', '!', '?', ';', '>']))
-    })?;
-    (word.len() > 10 && !word.contains(['"', '\\'])).then_some(word)
+    links(words).next().map(|range| &words[range])
 }
 
 pub fn view(app: &App, c: Colors) -> (Element<'_, Inner>, Element<'_, Inner>) {
@@ -127,7 +134,9 @@ mod tests {
         use super::link;
         assert_eq!(link("see (https://example.com/a?b=1,2)."), Some("https://example.com/a?b=1,2"));
         assert_eq!(link("http://example.com and https://b.example"), Some("http://example.com"));
-        for bad in ["no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
+        let all = |words: &'static str| super::links(words).map(|range| &words[range]).collect::<Vec<_>>();
+        assert_eq!(all("é https://a.example/x, (www.example.com)\nhttps://b.example"), ["https://a.example/x", "www.example.com", "https://b.example"]);
+        for bad in ["awww.", "www.", "no link", "file:///c:/x.exe", "https://", "https://a.b\\..\\c", "C:\\x.exe"] {
             assert_eq!(link(bad), None, "{bad}");
         }
     }

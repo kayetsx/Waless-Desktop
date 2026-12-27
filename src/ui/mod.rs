@@ -14,6 +14,7 @@ mod stats;
 mod stickers;
 mod story;
 mod veil;
+mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ use self::icon::{icon_button, labeled};
 use self::moving::{Reel, moving};
 use self::smooth::smooth;
 use self::veil::veil;
+use self::words::words;
 use crate::media::{self, Cached, File, Pic, Pixels};
 use crate::settings::{Settings, demo, here, root};
 use crate::store::{self, Chat, Kind, List, Message, Poster, Store};
@@ -2091,9 +2093,14 @@ fn video<'a>(app: &App, pic: Pic, name: &'a str, c: Colors) -> Element<'a, Msg> 
     labeled(icon::PLAY, label, false, c, Msg::Need { pic, fetch: true })
 }
 
+/// The blue of ticks and web addresses, readable on this color.
+fn blue(under: Color) -> Color {
+    rgb(if theme::ink(under) == Color::WHITE { 0x53bdeb } else { 0x0277bd })
+}
+
 /// How far my message got: a clock while it waits, one tick when sent, two when delivered, two blue ones when read.
 fn ticks<'a>(status: i64, soft: Color, under: Color) -> Element<'a, Msg> {
-    let blue = rgb(if theme::ink(under) == Color::WHITE { 0x53bdeb } else { 0x0277bd });
+    let blue = blue(under);
     let tick = |color, pad: iced::Padding| container(icon::icon(icon::TICK, 12.0).color(color)).padding(pad);
     let two = |color| stack![tick(color, iced::Padding::ZERO.right(5)), tick(color, iced::Padding::ZERO.left(5))].into();
     match status {
@@ -2137,6 +2144,8 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     // On a photo the time lies on black.
     let under = if over { Color::BLACK } else { c.mine };
     let foot = foot.push(m.mine.then(|| ticks(if chat == store::STATUS { m.status.min(store::SENT) } else { m.status }, soft, under)));
+    let back = if m.mine { c.mine } else { c.theirs };
+    let say = |what: &'a str| words(what, 15.0, blue(back), c.accent.scale_alpha(0.45));
     let face: Element<_> = match m.kind {
         Kind::Sticker => picture(app, pic, Size::new(150.0, 150.0), true),
         Kind::Photo => photo(app, pic, c),
@@ -2150,7 +2159,7 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
             text(m.text.trim_end_matches(store::AWAY)).size(15),
             labeled(icon::RETRY, "Load from phone", false, c, Msg::Recover),
         ].spacing(3).into(),
-        Kind::Text => text(&m.text).size(15).into(),
+        Kind::Text => say(&m.text),
     };
     let mut whole = if over {
         // The time lies on the picture.
@@ -2159,7 +2168,7 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
     } else {
         body = body.push(face);
         if let Some(caption) = caption {
-            body = body.push(container(text(caption).size(15)).padding(inset).max_width(320));
+            body = body.push(container(say(caption)).padding(inset).max_width(320));
         }
         column![body, container(foot).padding(inset)]
     }
@@ -2169,7 +2178,6 @@ fn bubble<'a>(app: &'a App, chat: &str, m: &'a Message, named: bool, c: Colors) 
         whole = whole.push(labeled(icon::RETRY, "Retry", false, c, Msg::Retry(m.id.clone())));
     }
     let edge = if framed { iced::Padding::new(3.0) } else { iced::Padding::from([7, 12]) };
-    let back = if m.mine { c.mine } else { c.theirs };
     let mut bubble: Element<_> = container(whole).padding(edge).max_width(460).style(fill(back, 12.0)).into();
     bubble = veil(app.settings.blur, c.text, bubble);
     if app.at.as_ref() == Some(&m.id) {
@@ -2238,6 +2246,22 @@ mod tests {
         shown: u32,
         name: &'static str,
         dir: PathBuf,
+        /// What was copied, and the web address that would have opened.
+        copied: Board,
+        opened: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct Board(String);
+
+    impl iced::advanced::Clipboard for Board {
+        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
+            None
+        }
+
+        fn write(&mut self, _: iced::advanced::clipboard::Kind, words: String) {
+            self.0 = words;
+        }
     }
 
     const ROOM: Size = Size::new(1400.0, 900.0);
@@ -2254,7 +2278,7 @@ mod tests {
         app.link = Link::Online;
         app.reload();
         let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(Font::with_name("Segoe UI"), 16.0.into(), None)).unwrap();
-        (Hand { renderer, cache: Some(Default::default()), shown: 0, name, dir }, app)
+        (Hand { renderer, cache: Some(Default::default()), shown: 0, name, dir, copied: Board::default(), opened: None }, app)
     }
 
     impl Hand {
@@ -2266,10 +2290,14 @@ mod tests {
             for events in events {
                 let mut messages = Vec::new();
                 let mut ui = UserInterface::build(view(app), ROOM, self.cache.take().unwrap(), &mut self.renderer);
-                let _ = ui.update(&events, mouse::Cursor::Available(at), &mut self.renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+                let _ = ui.update(&events, mouse::Cursor::Available(at), &mut self.renderer, &mut self.copied, &mut messages);
                 self.cache = Some(ui.into_cache());
                 for message in messages.into_iter().filter(|m| !matches!(m, Msg::Need { .. } | Msg::Play(_) | Msg::Rest(_) | Msg::Gone(_))) {
-                    let _ = update(app, message);
+                    match message {
+                        // Not in a real browser.
+                        Msg::Files(files::Msg::Link(url)) => self.opened = Some(url),
+                        message => drop(update(app, message)),
+                    }
                 }
             }
             if let Some(folder) = std::env::var_os("WALESS_SHOTS") {
@@ -2295,6 +2323,47 @@ mod tests {
         let (key, text) = if name == "Esc" { (keyboard::Key::Named(Named::Escape), None) } else { (keyboard::Key::Character(name.into()), Some(name.into())) };
         let physical_key = Physical::Unidentified(NativeCode::Unidentified);
         iced::Event::Keyboard(keyboard::Event::KeyPressed { modified_key: key.clone(), key, physical_key, location: Location::Standard, modifiers, text, repeat: false })
+    }
+
+    #[test]
+    fn words_can_be_selected_and_links_open() {
+        use iced::{Event, Point, mouse};
+        let (mut hand, mut app) = window("words");
+        let (press, release) = (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        let copy = [key("c", keyboard::Modifiers::CTRL)];
+        let jid = "101@s.whatsapp.net";
+        let words = "Read https://example.com/page now 👍";
+        let now = jiff::Timestamp::now().as_second();
+        app.store.add(jid, &Message { id: "link".into(), sender: jid.into(), text: words.into(), time: now, ..Default::default() }, false).unwrap();
+        let _ = update(&mut app, Msg::Goto(jid.into(), None));
+        let at = |x| Point::new(x, 790.0);
+        hand.act(&mut app, at(642.0), std::slice::from_ref(&press));
+        hand.act(&mut app, at(1100.0), std::slice::from_ref(&release));
+        hand.act(&mut app, at(1100.0), &copy);
+        assert_eq!((hand.copied.0.as_str(), &hand.opened), (words, &None), "a drag over a link does not open it");
+        hand.act(&mut app, at(720.0), &[press.clone(), release.clone()]);
+        assert_eq!(hand.opened.take().as_deref(), Some("https://example.com/page"));
+        hand.act(&mut app, at(642.0), std::slice::from_ref(&press));
+        hand.act(&mut app, at(1100.0), std::slice::from_ref(&release));
+        hand.act(&mut app, Point::new(1200.0, 300.0), &[press, release]);
+        hand.copied.0.clear();
+        hand.act(&mut app, at(720.0), &copy);
+        assert_eq!(hand.copied.0, "", "a click elsewhere ends the selection");
+
+        let long = "https://github.com/kayetsx/Waless-Desktop/releases/download/v0.1.1/Waless-setup-0.1.1.exe";
+        app.store.add("1@g.us", &Message { id: "mine".into(), mine: true, text: format!("{long}\nPlease try it"), time: now, status: store::SENT, ..Default::default() }, false).unwrap();
+        for (i, who) in ["100", "101", "102", "5001", "5002", "5003"].into_iter().enumerate() {
+            app.store.receipt("1@g.us", "mine", &format!("{who}@s.whatsapp.net"), i < 2, now - 60 * i as i64).unwrap();
+        }
+        app.store.react("1@g.us", "mine", &store::Reaction { sender: "101@s.whatsapp.net".into(), emoji: "🔥".into(), time: now }).unwrap();
+        let _ = update(&mut app, Msg::Goto("1@g.us".into(), None));
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Open("mine".into(), actions::Page::Info)));
+        hand.act(&mut app, Point::new(1390.0, 5.0), &[]);
+        app.store.receipt(jid, "10", jid, false, now - 700).unwrap();
+        let _ = update(&mut app, Msg::Goto(jid.into(), None));
+        let _ = update(&mut app, Msg::Actions(actions::Msg::Open("10".into(), actions::Page::Info)));
+        app.settings.theme = theme::presets()[0].clone();
+        hand.act(&mut app, Point::new(1390.0, 5.0), &[]);
     }
 
     #[test]
