@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::settings::data_dir;
+use crate::settings::{data_dir, root};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pic {
@@ -24,7 +24,7 @@ pub enum Pic {
 
 /// Previews from GIPHY; emptied at every start.
 pub fn gifs_dir() -> PathBuf {
-    data_dir().join("gifs")
+    root().join("gifs")
 }
 
 /// Frames in a row, each with how long it shows in ms. Long ones lose every other frame, so
@@ -281,6 +281,20 @@ pub fn known_ending(name: Option<&str>, kind: Option<&str>) -> Option<&'static s
     TYPES.iter().find(|(_, known)| short(known) == kind).map(|(known, _)| *known)
 }
 
+/// Marks a file as Windows marks downloads, so that Office opens it read-only and programs inside a ZIP are checked.
+pub fn from_internet(file: &std::path::Path) -> std::io::Result<()> {
+    let mut mark = file.as_os_str().to_owned();
+    mark.push(":Zone.Identifier");
+    fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+/// A name for saving a file: the sender's own without its ending and without signs Windows does not take.
+pub fn plain_name(name: &str) -> Option<String> {
+    let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let clean: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).take(120).collect();
+    Some(clean.trim().trim_end_matches('.').to_string()).filter(|name| !name.is_empty())
+}
+
 /// Videos that phones play without changing them first.
 pub fn is_video(file: &std::path::Path) -> bool {
     file_ending(file) == "mp4"
@@ -363,6 +377,23 @@ pub fn fill_demo() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_keeps_its_name_and_its_mark() {
+        assert_eq!(plain_name("Invoice March.pdf").as_deref(), Some("Invoice March"));
+        assert_eq!(plain_name("..\\a/b:c?.pdf").as_deref(), Some(".._a_b_c_"));
+        assert_eq!((plain_name(" .pdf"), plain_name("")), (None, None));
+        let at = |name: &str| std::env::temp_dir().join(format!("waless-mark-{}-{name}", std::process::id()));
+        let (tmp, file, saved) = (at("a.tmp"), at("a.pdf"), at("b.pdf"));
+        fs::write(&tmp, "x").unwrap();
+        from_internet(&tmp).unwrap();
+        fs::rename(&tmp, &file).unwrap();
+        fs::copy(&file, &saved).unwrap();
+        for path in [&file, &saved] {
+            assert!(fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap().contains("ZoneId=3"));
+            fs::remove_file(path).unwrap();
+        }
+    }
 
     #[test]
     fn names_from_other_people_cannot_leave_the_folder() {

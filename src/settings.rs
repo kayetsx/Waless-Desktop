@@ -1,5 +1,6 @@
 //! What the user can change, kept in `%LOCALAPPDATA%\Waless\settings.json`.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -35,7 +36,72 @@ pub fn demo() -> bool {
     std::env::args().any(|a| a == "--demo")
 }
 
+thread_local! {
+    /// Whose files this thread works on. Every connection has threads of its own.
+    static ACCOUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn enter(account: u32) {
+    ACCOUNT.set(account);
+}
+
+pub fn account() -> u32 {
+    ACCOUNT.get()
+}
+
+/// Work for another thread, on the files of the account that asks for it now.
+pub fn here<T>(work: impl FnOnce() -> T) -> impl Future<Output = T> {
+    let id = account();
+    async move {
+        enter(id);
+        work()
+    }
+}
+
+/// The folder of the account this thread works for.
 pub fn data_dir() -> PathBuf {
+    folder(account())
+}
+
+/// The first account lives where the only one used to be.
+pub fn folder(account: u32) -> PathBuf {
+    if account == 0 { root() } else { root().join(format!("account-{account}")) }
+}
+
+/// The accounts in this folder. At least one, which may still have to be linked.
+pub fn accounts(root: &Path) -> Vec<u32> {
+    let mut ids = vec![0];
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(|name| name.strip_prefix("account-")?.parse().ok()).filter(|id| *id > 0) else { continue };
+        match fs::read_to_string(entry.path().join(RETIRED)) {
+            // It never had chats, and nothing has it open yet.
+            Ok(why) if why == EMPTY => drop(fs::remove_dir_all(entry.path())),
+            Ok(_) => {}
+            Err(_) => ids.push(id),
+        }
+    }
+    if ids.len() > 1 && root.join(RETIRED).exists() {
+        ids.remove(0);
+    }
+    ids.sort();
+    ids
+}
+
+/// A number no account has or had.
+pub fn free(root: &Path) -> u32 {
+    (1..).find(|id| !root.join(format!("account-{id}")).exists()).unwrap_or(1)
+}
+
+const RETIRED: &str = "removed";
+const EMPTY: &str = "empty";
+
+/// Takes an account off the list. Its folder stays when it has chats.
+pub fn retire(folder: &Path, chats: bool) -> io::Result<()> {
+    fs::write(folder.join(RETIRED), if chats { "chats kept" } else { EMPTY })
+}
+
+/// What all accounts share: settings, the lock and pasted pictures.
+pub fn root() -> PathBuf {
     if demo() {
         return std::env::temp_dir().join(format!("waless-demo-{}", std::process::id()));
     }
@@ -44,7 +110,7 @@ pub fn data_dir() -> PathBuf {
 
 /// Makes this the only Waless on these chats, or shows the one that is running and returns false.
 pub fn alone() -> bool {
-    let dir = data_dir();
+    let dir = root();
     let _ = fs::create_dir_all(&dir);
     let Ok(file) = fs::File::create(dir.join("lock")) else { return true }; // opening the chats reports the real problem
     // The other one may still be starting, without its icon, or closing to make room for a new version.
@@ -147,6 +213,37 @@ mod tests {
         assert_eq!(s.theme.colors[0], Hex(0x123456));
         s.delete_theme("Mine");
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn accounts_are_listed_added_and_removed() {
+        let dir = std::env::temp_dir().join(format!("waless-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let add = || {
+            let id = free(&dir);
+            fs::create_dir_all(dir.join(format!("account-{id}"))).unwrap();
+            id
+        };
+        assert_eq!(accounts(&dir), [0]);
+        assert_eq!((add(), add(), add()), (1, 2, 3));
+        retire(&dir.join("account-1"), true).unwrap();
+        retire(&dir.join("account-2"), false).unwrap();
+        assert_eq!(accounts(&dir), [0, 3]);
+        assert!(dir.join("account-1").exists() && !dir.join("account-2").exists());
+        // The first account shares its folder with the settings, so it is only hidden.
+        retire(&dir, false).unwrap();
+        assert_eq!(accounts(&dir), [3]);
+        retire(&dir.join("account-3"), true).unwrap();
+        assert_eq!(accounts(&dir), [0]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn work_elsewhere_keeps_its_account() {
+        enter(7);
+        let work = here(account);
+        enter(0);
+        assert_eq!(std::thread::spawn(|| futures::executor::block_on(work)).join().unwrap(), 7);
     }
 
     #[test]

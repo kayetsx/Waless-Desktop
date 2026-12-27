@@ -21,8 +21,8 @@ use crate::settings::demo;
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// Show the window, and this chat if there is one.
-    Open(Option<String>),
+    /// Show the window, and this chat of this account if there is one.
+    Open(Option<(u32, String)>),
     Quit,
 }
 
@@ -37,7 +37,7 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Explorer announces with this that it restarted and lost every icon.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// The chat the notification on screen is about.
-static SUBJECT: Mutex<Option<String>> = Mutex::new(None);
+static SUBJECT: Mutex<Option<(u32, String)>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -157,7 +157,7 @@ pub fn remove() {
     }
 }
 
-pub fn notify(title: &str, body: &str, chat: Option<String>) {
+pub fn notify(title: &str, body: &str, chat: Option<(u32, String)>) {
     let window = WINDOW.load(Ordering::Acquire) as HWND;
     if window.is_null() {
         return;
@@ -350,11 +350,17 @@ pub fn camera() -> Option<PathBuf> {
         let files = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path());
         files.filter(|f| f.extension().is_some_and(|e| ["jpg", "jpeg", "mp4"].iter().any(|known| e.eq_ignore_ascii_case(known)))).collect()
     };
+    // Asked again, for this chat or another: only the last one gets the photo.
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    let turn = TURN.fetch_add(1, Ordering::Relaxed) + 1;
     let before = shots();
     std::process::Command::new("explorer").arg("microsoft.windows.camera:").spawn().ok()?;
     // shortcut: only the first one within ten minutes, take several when someone asks.
     for _ in 0..1200 {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        if TURN.load(Ordering::Relaxed) != turn {
+            return None;
+        }
         let Some(new) = shots().into_iter().find(|f| !before.contains(f)) else { continue };
         // The Camera app keeps a video open until it is complete.
         let whole = std::fs::metadata(&new).is_ok_and(|m| m.len() > 0) && std::fs::OpenOptions::new().append(true).open(&new).is_ok();

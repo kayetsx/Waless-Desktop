@@ -19,6 +19,7 @@ A light, native Windows client for your own WhatsApp chats, written in Rust. No 
 - **Status:** view and post
 - **Waiting:** see who still needs an answer from you, and who has not answered you
 - **Catch-up:** in a busy group, show only mentions, answers to you, links, files, polls and popular messages
+- **Accounts:** several WhatsApp accounts side by side, each with its own chats and connection
 - **Themes:** Light, Dark and Midnight, or your own colors
 - **Windows:** tray icon, notifications and keyboard shortcuts
 
@@ -34,7 +35,9 @@ cd waless
 cargo build --release
 ```
 
-Then run `target\release\waless.exe`. On your phone, open **WhatsApp > Linked devices > Link a device** and scan the QR code.
+Then run `target\release\waless.exe`. On your phone, open **WhatsApp > Linked devices > Link a device** and scan the QR code. Or choose **Use a phone number instead** in Waless and type the code it shows on your phone.
+
+To add another account, open **Settings > Account > Add another account**.
 
 Run the tests with `cargo test`.
 
@@ -42,7 +45,7 @@ To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 
 ## Your data
 
-Chats, settings and the login are stored on your PC in `%LOCALAPPDATA%\Waless`. They are not encrypted by Waless, so do not share that folder. GIF searches are sent to GIPHY.
+Chats, settings and the login are stored on your PC in `%LOCALAPPDATA%\Waless`; further accounts have a folder of their own in it (`account-1`, `account-2`, ...). They are not encrypted by Waless, so do not share that folder. GIF searches are sent to GIPHY.
 
 ## Shortcuts
 

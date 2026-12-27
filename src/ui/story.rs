@@ -9,6 +9,7 @@ use iced::widget::tooltip::Position;
 use super::icon::{self, icon_button};
 use super::{App, BACKGROUNDS, LARGE, avatar, day, fill, handle, load, local, rgb};
 use crate::media::{self, Cached, Pic, Pixels};
+use crate::settings::here;
 use crate::store::{self, Kind, Message, Poster};
 use crate::theme::{Colors, presets};
 use crate::video::{Margins, Now, Player};
@@ -140,7 +141,7 @@ fn fetch(app: &mut App) -> Task<super::Msg> {
         Cached::Yes if matches!(pic, Pic::Video { .. }) => {
             window::latest().and_then(window::raw_id::<super::Msg>).map(move |window| super::Msg::Story(Msg::Window(id.clone(), window)))
         }
-        Cached::Yes => Task::perform(async move { load(&pic, LARGE) }, move |p| super::Msg::Story(Msg::Photo(id.clone(), p))),
+        Cached::Yes => Task::perform(here(move || load(&pic, LARGE)), move |p| super::Msg::Story(Msg::Photo(id.clone(), p))),
         Cached::No if app.order(Order::Fetch(pic)) => Task::none(),
         _ => {
             if let Some(story) = &mut app.story {

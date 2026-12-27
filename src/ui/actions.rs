@@ -1,5 +1,6 @@
 //! What a message offers: quick reactions, and the list behind its arrow or a right-click.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
@@ -143,18 +144,22 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
             }
         }
         Msg::Save(file) => {
-            app.actions = None;
+            let named = app.actions.take().filter(|menu| menu.m.kind == Kind::File);
+            let named = named.and_then(|menu| app.store.media(&menu.chat, &menu.m.id)).and_then(|m| crate::wa::file_name(&m)).and_then(|name| media::plain_name(&name));
             return aside(move || {
-                let bytes = std::fs::read(&file).ok();
                 // Pictures are kept without their own ending.
                 let ending = match file.extension().and_then(|e| e.to_str()) {
                     Some(ending) if ending != "img" => ending,
-                    _ => media::ending(bytes.as_deref().unwrap_or_default()),
+                    _ => {
+                        let mut head = Vec::new();
+                        let _ = std::fs::File::open(&file).and_then(|f| f.take(64).read_to_end(&mut head));
+                        media::ending(&head)
+                    }
                 };
-                let name = local(jiff::Timestamp::now().as_second(), "Waless %Y-%m-%d %H.%M.%S");
+                let name = named.unwrap_or_else(|| local(jiff::Timestamp::now().as_second(), "Waless %Y-%m-%d %H.%M.%S"));
                 let place = tray::pick_place(&format!("{name}.{ending}"), ending)?;
-                let saved = bytes.is_some_and(|bytes| std::fs::write(place, bytes).is_ok());
-                (!saved).then_some("Could not save the file there.")
+                // Copied by Windows, so a large video never has to fit in memory.
+                std::fs::copy(&file, place).is_err().then_some("Could not save the file there.")
             });
         }
         Msg::CopyPhoto(file) => {

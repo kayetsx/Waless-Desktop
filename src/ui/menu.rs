@@ -67,7 +67,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
                 _ => false,
             };
             if app.ask(order) && leave {
-                app.open = None;
+                app.leave(); // keeps what was not sent
             }
         }
     }

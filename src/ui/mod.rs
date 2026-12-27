@@ -1,3 +1,4 @@
+mod accounts;
 mod actions;
 mod attach;
 mod icon;
@@ -26,7 +27,7 @@ use self::icon::{icon_button, labeled};
 use self::moving::{Reel, moving};
 use self::smooth::smooth;
 use crate::media::{self, Cached, File, Pic, Pixels};
-use crate::settings::{Settings, data_dir, demo};
+use crate::settings::{Settings, demo, here, root};
 use crate::store::{self, Chat, Kind, List, Message, Poster, Store};
 use crate::theme::{self, Colors};
 use crate::tray;
@@ -87,7 +88,43 @@ enum Link {
     Offline,
 }
 
+/// Linking by typing a code on the phone instead of scanning one.
+#[derive(Default)]
+struct Phone {
+    number: String,
+    step: Step,
+    /// This connection was asked for a code, so its QR codes may have run out unnoticed.
+    used: bool,
+    notice: String,
+}
+
+#[derive(Default, PartialEq)]
+enum Step {
+    #[default]
+    Type,
+    /// The code is asked for as soon as there is a connection.
+    Wait,
+    Asked,
+    Code(String),
+}
+
+/// An account in the list of accounts.
+#[derive(Clone, PartialEq)]
+struct Face {
+    id: u32,
+    name: String,
+    /// Chats with new messages.
+    unread: usize,
+}
+
 struct App {
+    /// The number of its folder.
+    id: u32,
+    /// The name or number of this account, once it is known.
+    me: Option<String>,
+    /// All accounts, this one too.
+    faces: Vec<Face>,
+    phone: Option<Phone>,
     store: Store,
     link: Link,
     linked: bool,
@@ -169,6 +206,14 @@ struct App {
 #[derive(Debug, Clone)]
 enum Msg {
     Connect,
+    /// Typing a phone number, or back to the QR code.
+    Phone(Option<String>),
+    GetCode,
+    /// The next four are handled by `accounts`.
+    Account(u32),
+    NewAccount,
+    RemoveAccount,
+    Quit,
     Wa(Update),
     Focus(bool),
     Close,
@@ -275,12 +320,12 @@ fn look(app: &App) -> Theme {
 }
 
 pub fn run() -> iced::Result {
-    use_emoji(&data_dir().join("emoji.ttf"));
-    iced::application(boot, update, view)
+    use_emoji(&root().join("emoji.ttf"));
+    iced::application(accounts::boot, accounts::update, accounts::view)
         .title("Waless")
-        .theme(look)
-        .scale_factor(|app: &App| f32::from(app.settings.size) / 100.0)
-        .subscription(subscription)
+        .theme(accounts::look)
+        .scale_factor(accounts::scale)
+        .subscription(accounts::subscription)
         .default_font(Font::with_name("Segoe UI"))
         .window(window::Settings {
             size: (1100.0, 720.0).into(),
@@ -292,21 +337,13 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-fn boot() -> (App, Task<Msg>) {
-    let mut app = new(Store::open(&data_dir()).expect("main opened this database a moment ago"), Settings::load(&data_dir()));
-    let _ = std::fs::remove_dir_all(media::gifs_dir());
-    app.news = app.settings.seen != news::VERSION;
-    app.reload();
-    if demo() && let Some(first) = app.chats.first() {
-        let open = Msg::Open(first.clone());
-        return (app, Task::done(open));
-    }
-    (app, Task::none())
-}
-
-fn new(store: Store, settings: Settings) -> App {
+fn new(id: u32, store: Store, settings: Settings) -> App {
     let linked = store.linked();
     App {
+        id,
+        me: None,
+        faces: Vec::new(),
+        phone: None,
         store,
         link: if linked { Link::Starting } else { Link::Off(String::new()) },
         linked: linked || demo(),
@@ -360,10 +397,6 @@ fn new(store: Store, settings: Settings) -> App {
 }
 
 fn subscription(app: &App) -> Subscription<Msg> {
-    let connection = match app.link {
-        Link::Off(_) => Subscription::none(),
-        _ => Subscription::run(wa::connect).map(Msg::Wa),
-    };
     let beat = if app.story.as_ref().is_some_and(|s| !s.paused) { Subscription::run(story::ticks).map(Msg::Story) } else { Subscription::none() };
     let window = iced::event::listen_with(|event, taken, _| match event {
         iced::Event::Window(window::Event::Resized(_)) => Some(Msg::Resized),
@@ -375,7 +408,7 @@ fn subscription(app: &App) -> Subscription<Msg> {
         iced::Event::Window(window::Event::CloseRequested) => Some(Msg::Close),
         _ => None,
     });
-    Subscription::batch([connection, window, beat, Subscription::run(tray::events).map(Msg::Tray)])
+    Subscription::batch([window, beat, Subscription::run(tray::events).map(Msg::Tray)])
 }
 
 fn to_end() -> Task<Msg> {
@@ -409,6 +442,10 @@ impl App {
                 return;
             }
         }
+        for chat in &mut self.chats {
+            chat.blocked = self.blocked.contains(&chat.jid);
+        }
+        self.me = self.store.me().map(|(number, name)| name.unwrap_or_else(|| format!("+{number}")));
         self.lists = self.store.lists().unwrap_or_default();
         if let Filter::List(id) = &self.filter
             && !self.lists.iter().any(|list| list.id == *id)
@@ -427,7 +464,7 @@ impl App {
             *open = fresh.clone();
         }
         self.messages = match self.missed.get(&open.jid).filter(|_| self.catching) {
-            Some(since) => self.store.catch_up(&open.jid, *since),
+            Some(since) => self.store.catch_up(&open.jid, *since, self.limit),
             None => self.store.messages(&open.jid, self.limit),
         }
         .unwrap_or_default();
@@ -456,14 +493,21 @@ impl App {
     }
 
     /// Tells people their messages were read, only while I can actually see them.
-    fn mark_read(&self) {
+    fn mark_read(&mut self) {
         if self.focused
             && self.page.is_none()
             && self.tab != Tab::Status
             && let Some(open) = &self.open
             && (open.unread > 0 || open.marked)
         {
-            self.order(Order::Read(open.jid.clone()));
+            let (chat, unread, busy) = (open.jid.clone(), open.unread, open.group && open.unread >= BUSY);
+            // Before it counts as read, even if it was open all the time.
+            let since = busy.then(|| self.store.unread_since(&chat, unread));
+            if self.order(Order::Read(chat.clone()))
+                && let Some(since) = since
+            {
+                self.missed.entry(chat).or_insert(since);
+            }
         }
     }
 
@@ -484,7 +528,7 @@ impl App {
             Cached::Yes => {
                 self.asked.insert(pic.clone());
                 let file = pic.clone();
-                Task::perform(async move { load(&file, SMALL) }, move |pixels| Msg::Decoded(pic.clone(), pixels))
+                Task::perform(here(move || load(&file, SMALL)), move |pixels| Msg::Decoded(pic.clone(), pixels))
             }
             Cached::No if fetch && self.order(Order::Fetch(pic.clone())) => {
                 self.failed.remove(&pic);
@@ -560,7 +604,7 @@ fn paste(app: &App) -> Task<Msg> {
     })
 }
 
-fn quit() -> Task<Msg> {
+fn quit<T>() -> Task<T> {
     tray::remove();
     iced::exit()
 }
@@ -587,12 +631,12 @@ fn load(pic: &Pic, side: u32) -> Option<Pixels> {
 /// Reads all frames of something that may move.
 fn play(pic: Pic) -> Task<Msg> {
     let file = pic.clone();
-    let read = async move {
+    let read = here(move || {
         match file {
             Pic::Loop { .. } => player::frames(&file.path(), STICKER, media::MOST),
             _ => std::fs::read(file.path()).map(|bytes| media::frames(&bytes, STICKER)).unwrap_or_default(),
         }
-    };
+    });
     Task::perform(read, move |frames| Msg::Moving(pic.clone(), frames))
 }
 
@@ -603,12 +647,38 @@ fn handle(p: Pixels) -> Handle {
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     match msg {
         Msg::Connect => app.link = Link::Starting,
+        Msg::Phone(Some(number)) => {
+            let phone = app.phone.get_or_insert_default();
+            phone.number = number;
+            phone.notice.clear();
+        }
+        Msg::Phone(None) => {
+            // The next connection gets new QR codes.
+            if app.phone.take().is_some_and(|phone| phone.used || phone.step == Step::Wait) && app.order(Order::Stop) {
+                app.link = Link::Starting;
+            }
+        }
+        Msg::GetCode => {
+            let Some(phone) = &mut app.phone else { return Task::none() };
+            if let Err(why) = wa::phone_number(&phone.number) {
+                phone.notice = why.into();
+                return Task::none();
+            }
+            (phone.step, phone.notice) = (Step::Wait, String::new());
+            if matches!(app.link, Link::Qr(_)) {
+                app.ask_code();
+            } else if matches!(app.link, Link::Off(_)) {
+                app.link = Link::Starting;
+            }
+        }
+        // `accounts` takes these.
+        Msg::Account(_) | Msg::NewAccount | Msg::RemoveAccount | Msg::Quit => {}
         Msg::Wa(update) => return on_wa(app, update),
         Msg::Focus(focused) => {
             app.focused = focused;
             app.mark_read();
         }
-        Msg::Close if app.settings.tray && app.linked && tray::ready() && !app.closing => {
+        Msg::Close if app.settings.tray && (app.linked || app.faces.len() > 1) && tray::ready() && !app.closing => {
             app.focused = false;
             app.menu = None;
             app.actions = None;
@@ -620,17 +690,14 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             return window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden));
         }
         Msg::Close | Msg::Tray(tray::Event::Quit) => {
-            if matches!(app.link, Link::Off(_)) || app.closing {
-                return quit();
-            }
-            app.closing = true;
-            app.orders = None; // ends the connection, which answers with Closed
+            // Asked a second time: no more waiting.
+            return if app.closing { quit() } else { Task::done(Msg::Quit) };
         }
         Msg::Tray(tray::Event::Open(chat)) => {
             let show = window::latest().and_then(|id| {
                 Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)])
             });
-            let chat = chat.and_then(|jid| app.chats.iter().find(|c| c.jid == jid).cloned());
+            let chat = chat.and_then(|(_, jid)| app.chats.iter().find(|c| c.jid == jid).cloned());
             let Some(chat) = chat else { return show };
             app.page = None;
             app.viewer = None;
@@ -762,13 +829,14 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.news = show;
             if !show && app.settings.seen != news::VERSION {
                 app.settings.seen = news::VERSION.into();
-                if let Err(problem) = app.settings.save(&data_dir()) {
+                if let Err(problem) = app.settings.save(&root()) {
                     app.notice = format!("Could not save settings: {problem}");
                 }
             }
         }
         Msg::Catching(on) => {
             app.catching = on;
+            app.limit = PAGE;
             app.reload();
             return Task::batch([to_end(), write()]);
         }
@@ -777,6 +845,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 app.missed.remove(&open.jid);
             }
             app.catching = false;
+            app.limit = PAGE;
             app.reload();
         }
         Msg::Adding(msg) => return attach::update(app, msg),
@@ -793,9 +862,10 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::View(pic) => {
             app.viewing = Some(pic.path());
-            return Task::perform(async move { load(&pic, LARGE) }, Msg::Viewing);
+            return Task::perform(here(move || load(&pic, LARGE)), Msg::Viewing);
         }
-        Msg::Viewing(pixels) => app.viewer = pixels.map(handle),
+        // Unless another account was shown meanwhile.
+        Msg::Viewing(pixels) => app.viewer = pixels.filter(|_| app.viewing.is_some()).map(handle),
         Msg::CloseView => app.viewer = None,
         Msg::Story(msg) => return story::update(app, msg),
         Msg::Resized => {
@@ -832,12 +902,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Open(chat) => {
             app.leave();
             (app.draft, app.attached) = app.drafts.remove(&chat.jid).unwrap_or_default();
-            // Before the chat counts as read.
             app.catching = false;
-            if chat.group && chat.unread >= BUSY {
-                let since = app.store.unread_since(&chat.jid, chat.unread);
-                app.missed.entry(chat.jid.clone()).or_insert(since);
-            }
             app.open = Some(chat);
             app.forget_pictures();
             app.limit = PAGE;
@@ -881,7 +946,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             }
             if let Some(chat) = app.open.as_ref().map(|c| c.jid.clone())
                 && !text.is_empty()
-                && app.order(Order::Send { chat, text: text.into(), about: app.replying.as_ref().map(|m| m.id.clone()) })
+                && app.ask(Order::Send { chat, text: text.into(), about: app.replying.as_ref().map(|m| m.id.clone()) })
             {
                 app.replying = None;
                 app.draft.clear();
@@ -899,6 +964,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if matches!(msg, settings::Msg::LogOut) {
                 app.order(Order::LogOut);
             }
+            if matches!(msg, settings::Msg::AddAccount) {
+                return Task::done(Msg::NewAccount);
+            }
             if matches!(msg, settings::Msg::News) {
                 app.news = true;
             }
@@ -915,12 +983,26 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
         Update::Ready(orders) if !app.closing => app.orders = Some(orders),
         Update::Ready(_) => {}
         Update::Qr(code) => match qr_code::Data::new(code) {
-            Ok(data) => app.link = Link::Qr(data),
+            Ok(data) => {
+                app.link = Link::Qr(data);
+                if app.phone.as_ref().is_some_and(|phone| phone.step == Step::Wait) {
+                    app.ask_code();
+                }
+            }
             Err(problem) => app.link = Link::Off(format!("Could not draw the QR code: {problem}")),
         },
         Update::Online => {
             app.link = Link::Online;
             app.linked = true;
+            app.phone = None;
+        }
+        Update::Code(answer) => {
+            if let Some(phone) = &mut app.phone {
+                match answer {
+                    Ok(code) => phone.step = Step::Code(code),
+                    Err(why) => (phone.step, phone.notice) = (Step::Type, why),
+                }
+            }
         }
         Update::Offline => {
             if app.linked {
@@ -944,7 +1026,11 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
         }
         Update::Notify { chat, title, body } => {
             if app.settings.notify && !app.focused {
-                tray::notify(&title, &body, Some(chat));
+                let title = match &app.me {
+                    Some(me) if app.faces.len() > 1 => format!("{title} ({me})"),
+                    _ => title,
+                };
+                tray::notify(&title, &body, Some((app.id, chat)));
             }
         }
         Update::Audience(who) => app.composer.audience = Some(who),
@@ -956,7 +1042,10 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             app.composer.posting = false;
             app.composer.notice = why;
         }
-        Update::Blocked(people) => app.blocked = people.into_iter().collect(),
+        Update::Blocked(people) => {
+            app.blocked = people.into_iter().collect();
+            app.reload();
+        }
         Update::Unsent { chat, text, files, about } => {
             let (draft, _) = app.unsent(&chat);
             // Before what was typed meanwhile.
@@ -985,7 +1074,7 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
             app.missed.clear();
             app.poster = None;
             app.stop(if confirmed {
-                "You are logged out. Scan a new QR code to continue.".into()
+                "You are logged out. Link an account to continue.".into()
             } else {
                 "Logged out on this PC, but WhatsApp did not confirm it. On your phone, remove Waless under Linked devices.".into()
             });
@@ -993,7 +1082,8 @@ fn on_wa(app: &mut App, update: Update) -> Task<Msg> {
         Update::Stopped(why) => app.stop(why),
         Update::Closed => {
             if app.closing {
-                return quit();
+                app.link = Link::Off(String::new());
+                return Task::done(Msg::Quit);
             }
         }
     }
@@ -1005,8 +1095,22 @@ impl App {
         self.orders = None;
         // These will not be answered any more, so they may be asked for again.
         self.asked.clear();
+        if let Some(phone) = &mut self.phone {
+            // While I am still typing, an expired QR code is not worth a word.
+            phone.notice = if phone.step == Step::Type { String::new() } else { why.clone() };
+            (phone.step, phone.used) = (Step::Type, false);
+        }
         if !self.closing {
             self.link = Link::Off(why);
+        }
+    }
+
+    fn ask_code(&mut self) {
+        let Some(number) = self.phone.as_ref().and_then(|phone| wa::phone_number(&phone.number).ok()) else { return };
+        if self.order(Order::Code(number))
+            && let Some(phone) = &mut self.phone
+        {
+            (phone.step, phone.used) = (Step::Asked, true);
         }
     }
 }
@@ -1141,6 +1245,7 @@ fn rail(app: &App, c: Colors) -> Element<'_, Msg> {
         tab(icon::STATUS, "Status", Tab::Status),
         tab(icon::COMMUNITY, "Communities", Tab::Communities),
         space().height(Fill),
+        (app.faces.len() > 1).then(|| column(app.faces.iter().map(|face| account(face, face.id == app.id, c))).spacing(6)),
         icon_button(icon::SETTINGS, "Settings", settings, c, Position::Right, Msg::ShowSettings),
     ].spacing(6).align_x(Center))
     .padding([16, 4])
@@ -1150,7 +1255,69 @@ fn rail(app: &App, c: Colors) -> Element<'_, Msg> {
     .into()
 }
 
+/// One of my accounts: its first letter, and how many of its chats have new messages.
+fn account<'a>(face: &'a Face, on: bool, c: Colors) -> Element<'a, Msg> {
+    let first = face.name.chars().find(|ch| ch.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
+    let square = button(container(text(first).size(16)).center(36)).padding(2).on_press(Msg::Account(face.id)).style(move |_, status| button::Style {
+        background: Some(if on { c.accent.scale_alpha(0.25) } else { c.text.scale_alpha(if status == button::Status::Hovered { 0.2 } else { 0.1 }) }.into()),
+        text_color: c.text,
+        border: Border { color: if on { c.accent } else { Color::TRANSPARENT }, width: 2.0, radius: 20.0.into() },
+        ..Default::default()
+    });
+    let count = (face.unread > 0 && !on).then(|| {
+        let count = text(if face.unread > 99 { "99+".into() } else { face.unread.to_string() }).size(10).color(theme::ink(c.accent));
+        container(container(count).padding([1, 5]).style(fill(c.accent, 7.0))).align_right(40)
+    });
+    let name = container(text(&face.name).size(12).color(theme::ink(c.text))).padding([4, 9]).style(fill(c.text, 6.0));
+    iced::widget::tooltip(stack![square].push(count), name, Position::Right).gap(6).into()
+}
+
+const WARNING: &str = "Waless is an unofficial app. WhatsApp's terms do not allow unofficial apps, and it can ban a number that uses one. Use a spare number first.";
+
 fn login(app: &App, c: Colors) -> Element<'_, Msg> {
+    let mut card = match &app.phone {
+        Some(phone) => with_number(phone, c),
+        None => with_qr(app, c),
+    };
+    if !app.notice.is_empty() {
+        card = card.push(text(&app.notice).center());
+    }
+    if app.faces.len() > 1 {
+        card = card.push(labeled(icon::CLOSE, "Remove this account", false, c, Msg::RemoveAccount));
+        if app.me.is_some() {
+            card = card.push(text("Its saved chats stay on this PC.").size(13));
+        }
+    }
+    container(scrollable(container(card).padding(32).style(fill(c.panel, 16.0)))).center(Fill).into()
+}
+
+fn with_number(phone: &Phone, c: Colors) -> iced::widget::Column<'_, Msg> {
+    let mut card = column![text("Link with your phone number").size(24)].spacing(16).align_x(Center).max_width(460);
+    if let Step::Code(code) = &phone.step {
+        let (first, last) = code.split_at_checked(4).unwrap_or((code, ""));
+        card = card
+            .push(container(text(format!("{first}-{last}")).size(38).color(c.accent)).padding([14, 26]).style(fill(c.background, 12.0)))
+            .push(text("On your phone, open WhatsApp, go to Linked devices, choose Link a device, then Link with phone number instead. Type this code there within 3 minutes.").center());
+    } else {
+        let mut number = text_input("62 812 3456 7890", &phone.number).id("phone").style(field(c, 10.0)).size(18).padding(12).width(340);
+        if phone.step == Step::Type {
+            number = number.on_input(|n| Msg::Phone(Some(n))).on_submit(Msg::GetCode);
+        }
+        card = card.push(text("Type the number of this WhatsApp account, starting with the country code.").center()).push(number);
+    }
+    if !phone.notice.is_empty() {
+        card = card.push(text(&phone.notice).center());
+    }
+    card = match phone.step {
+        Step::Type => card.push(text(WARNING).size(13).center()).push(labeled(icon::PHONE, "Get a code", true, c, Msg::GetCode)),
+        Step::Wait => card.push(text("Connecting to WhatsApp...")),
+        Step::Asked => card.push(text("Asking for a code...")),
+        Step::Code(_) => card.push(labeled(icon::RETRY, "Get a new code", false, c, Msg::GetCode)),
+    };
+    card.push(labeled(icon::QR, "Use a QR code instead", false, c, Msg::Phone(None)))
+}
+
+fn with_qr(app: &App, c: Colors) -> iced::widget::Column<'_, Msg> {
     let mut card = column![text("Link your account").size(24)].spacing(16).align_x(Center).max_width(460);
     card = match &app.link {
         Link::Qr(data) => card
@@ -1160,12 +1327,12 @@ fn login(app: &App, c: Colors) -> Element<'_, Msg> {
             if !why.is_empty() {
                 card = card.push(text(why).center());
             }
-            card.push(text("Waless is an unofficial app. WhatsApp's terms do not allow unofficial apps, and it can ban a number that uses one. Use a spare number first.").center())
+            card.push(text(WARNING).center())
                 .push(labeled(icon::QR, "Show QR code", true, c, Msg::Connect))
         }
         _ => card.push(text("Connecting to WhatsApp...")),
     };
-    container(container(card).padding(32).style(fill(c.panel, 16.0))).center(Fill).into()
+    card.push(labeled(icon::PHONE, "Use a phone number instead", false, c, Msg::Phone(Some(String::new()))))
 }
 
 /// Someone's photo, or their first letter until there is one.
@@ -1219,7 +1386,7 @@ fn when(time: i64) -> String {
 /// Whether someone waits in this chat: `Some(true)` when it is me who waits, `Some(false)` when it is them.
 fn waits(chat: &Chat, now: i64) -> Option<bool> {
     let age = now - chat.time;
-    let talk = !chat.group && !chat.archived && !chat.settled && !chat.last.is_empty() && !chat.name.ends_with(" (You)");
+    let talk = !chat.group && !chat.archived && !chat.settled && !chat.blocked && !chat.last.is_empty() && !chat.name.ends_with(" (You)");
     // Older than two weeks is over, and nobody has to answer within the hour.
     (talk && age < 14 * 86_400 && (!chat.mine || age > 3600)).then_some(chat.mine)
 }
@@ -1562,7 +1729,7 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     }
 
     let mut lines = column![].spacing(6).padding([12, 24]);
-    if app.messages.len() as u32 == app.limit && !app.catching {
+    if app.messages.len() as u32 == app.limit {
         lines = lines.push(container(pill("Show older messages", false, c, Msg::Older)).center_x(Fill));
     }
     let mut before: Option<(&Message, String)> = None;
@@ -1593,6 +1760,10 @@ fn conversation(app: &App, c: Colors, narrow: bool) -> Element<'_, Msg> {
     // A click beside the messages goes on writing.
     let talk = mouse_area(smooth(scrollable(lines).id("messages").anchor_bottom().height(Fill))).on_press(Msg::Write);
     body = body.push(stack![talk].push(app.adding.as_ref().map(|page| attach::view(page, c))));
+    // The list, where it usually stands, is not on screen now.
+    if narrow && !app.notice.is_empty() {
+        body = body.push(container(text(&app.notice).size(13)).padding([6, 14]).width(Fill).style(fill(c.panel, 0.0)));
+    }
     if let Some(m) = &app.replying {
         body = body.push(actions::replying(m, c));
     }
@@ -1796,6 +1967,7 @@ mod tests {
         let last = |mine, ago: i64| Chat { last: "hi".into(), mine, time: now - ago, ..chat("A", false, 0) };
         assert_eq!((waits(&last(false, 5), now), waits(&last(true, 5), now), waits(&last(true, 7200), now)), (Some(false), None, Some(true)));
         assert_eq!((waits(&last(false, 15 * 86_400), now), waits(&Chat { settled: true, ..last(false, 5) }, now), waits(&Chat { group: true, ..last(false, 5) }, now)), (None, None, None));
+        assert_eq!(waits(&Chat { blocked: true, ..last(false, 5) }, now), None);
         assert_eq!(names("club", Filter::All), ["Old club"]);
         assert_eq!(visible(&chats, &[], "", &Filter::All, true).len(), 1);
         assert!(names("nobody", Filter::All).is_empty());
@@ -1814,7 +1986,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir).unwrap();
         store::fill_demo(&store).unwrap();
-        let mut app = new(store, Settings::default());
+        let mut app = new(0, store, Settings::default());
         app.linked = true;
         app.link = Link::Online;
         app.reload();
@@ -1941,9 +2113,15 @@ mod tests {
         let _ = update(&mut app, Msg::Filter(Filter::Waiting));
         act(&mut app, Point::new(300.0, 300.0), &[]);
         let _ = update(&mut app, Msg::Filter(Filter::All));
-        let mut busy = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
-        busy.unread = 900;
+        let busy = app.chats.iter().find(|c| c.name == "Family group").unwrap().clone();
         let _ = update(&mut app, Msg::Open(busy));
+        // It fills up while the window is hidden.
+        let (orders, _inbox) = futures::channel::mpsc::unbounded();
+        app.orders = Some(orders);
+        app.focused = false;
+        app.open.as_mut().unwrap().unread = 900;
+        let _ = update(&mut app, Msg::Focus(true));
+        app.orders = None;
         act(&mut app, input, &[]);
         let all = app.messages.len();
         let _ = update(&mut app, Msg::Catching(true));
@@ -1967,6 +2145,32 @@ mod tests {
         assert!(app.page.is_some());
         let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -9999.0 } });
         act(&mut app, input, &[wheel]);
+        // Linking another account with a phone number.
+        app.page = None;
+        app.linked = false;
+        app.link = Link::Off(String::new());
+        app.faces = vec![Face { id: 0, name: "Rina".into(), unread: 0 }, Face { id: 1, name: "Work".into(), unread: 12 }];
+        act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Phone(Some("0812 3456".into())));
+        let _ = update(&mut app, Msg::GetCode);
+        assert!(matches!(app.link, Link::Off(_)), "a number without its country code goes nowhere");
+        act(&mut app, input, &[]);
+        let _ = update(&mut app, Msg::Phone(Some("+62 812-3456-7890".into())));
+        let _ = update(&mut app, Msg::GetCode);
+        let (orders, mut inbox) = futures::channel::mpsc::unbounded();
+        let _ = on_wa(&mut app, Update::Ready(orders));
+        let _ = on_wa(&mut app, Update::Qr("1".into()));
+        let _ = on_wa(&mut app, Update::Qr("2".into()));
+        assert!(matches!(inbox.try_recv(), Ok(Order::Code(number)) if number == "6281234567890"));
+        assert!(inbox.try_recv().is_err(), "the next QR code does not ask for a second one");
+        let _ = on_wa(&mut app, Update::Code(Ok("ABCD1234".into())));
+        act(&mut app, input, &[]);
+        let _ = on_wa(&mut app, Update::Code(Err("Too late.".into())));
+        let _ = update(&mut app, Msg::Phone(None));
+        assert!(matches!(inbox.try_recv(), Ok(Order::Stop)), "no old QR code is shown again");
+        app.phone = Some(Phone::default());
+        let _ = on_wa(&mut app, Update::Online);
+        assert!(app.linked && app.phone.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

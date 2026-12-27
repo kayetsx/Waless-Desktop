@@ -60,6 +60,8 @@ pub struct Chat {
     pub marked: bool,
     /// I said its last message needs no answer.
     pub settled: bool,
+    /// I blocked this person. Filled in by the window, which hears it from WhatsApp.
+    pub blocked: bool,
 }
 
 /// A list of chats that I made on my phone.
@@ -450,9 +452,9 @@ impl Store {
         self.0.query_row(sql, params![chat, unread.saturating_sub(1)], |r| r.get(0)).unwrap_or(0)
     }
 
-    /// Removes a chat's messages up to a time, except starred ones. With `delete` those go too, and the chat leaves the list unless newer ones are left.
-    pub fn clear(&self, chat: &str, delete: bool, upto: i64) -> Result<()> {
-        self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2 AND (?3 OR NOT starred)", params![chat, upto, delete])?;
+    /// Removes a chat's messages up to a time, and with `starred` those too. With `delete` the chat leaves the list, unless newer ones are left.
+    pub fn clear(&self, chat: &str, delete: bool, starred: bool, upto: i64) -> Result<()> {
+        self.0.execute("DELETE FROM messages WHERE chat = ?1 AND time <= ?2 AND (?3 OR NOT starred)", params![chat, upto, starred])?;
         for table in ["reactions", "receipts"] {
             self.0.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id NOT IN (SELECT id FROM messages WHERE chat = ?1)"), [chat])?;
         }
@@ -533,8 +535,8 @@ impl Store {
     }
 
     /// The ids of messages that may have a picture on disk.
-    pub fn pictured(&self, chat: &str, delete: bool, upto: i64) -> Result<Vec<String>> {
-        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0 AND time <= ?2 AND (?3 OR NOT starred)")?.query_map(params![chat, upto, delete], |r| r.get(0))?.collect()
+    pub fn pictured(&self, chat: &str, starred: bool, upto: i64) -> Result<Vec<String>> {
+        self.0.prepare("SELECT id FROM messages WHERE chat = ?1 AND kind != 0 AND time <= ?2 AND (?3 OR NOT starred)")?.query_map(params![chat, upto, starred], |r| r.get(0))?.collect()
     }
 
     /// My favorite chats in order: (WhatsApp's id, the chat here).
@@ -652,14 +654,26 @@ impl Store {
         self.0.execute("UPDATE messages SET status = ?1 WHERE status = ?2 AND mine", [FAILED, SENDING]).map(drop)
     }
 
-    /// Changes the text of a message, only when `sender` is the one who wrote it.
-    pub fn rewrite(&self, chat: &str, id: &str, mine: bool, sender: &str, text: &str) -> Result<()> {
+    /// Changes the text of a message, only when `sender` is the one who wrote it. Returns whether it did.
+    pub fn rewrite(&self, chat: &str, id: &str, mine: bool, sender: &str, text: &str) -> Result<bool> {
         self.0
             .execute(
                 "UPDATE messages SET text = ?5 WHERE chat = ?1 AND id = ?2 AND mine = ?3 AND (mine OR sender = ?4)",
                 params![chat, id, mine, sender, text],
             )
-            .map(drop)
+            .map(|changed| changed > 0)
+    }
+
+    pub fn set_media(&self, chat: &str, id: &str, media: &[u8]) -> Result<()> {
+        self.0.execute("UPDATE messages SET media = ?3 WHERE chat = ?1 AND id = ?2", params![chat, id, media]).map(drop)
+    }
+
+    /// Whose chats these are: the number, and the name I gave myself if it is known.
+    pub fn me(&self) -> Option<(String, Option<String>)> {
+        let number: String = self.0.query_row("SELECT substr(key, 9) FROM meta WHERE key LIKE 'account %'", [], |r| r.get(0)).ok()?;
+        let name: Option<String> = self.0.query_row("SELECT name FROM names WHERE jid = ?1", [format!("{number}@s.whatsapp.net")], |r| r.get(0)).ok();
+        let name = name.map(|name| name.trim_end_matches(" (You)").trim().to_string()).filter(|name| !name.is_empty());
+        Some((number, name))
     }
 
     /// Clears the unread count, and notes which senders are still to be told.
@@ -718,6 +732,7 @@ impl Store {
                     marked: r.get(12)?,
                     favorite: r.get(13)?,
                     settled: r.get(14)?,
+                    blocked: false,
                     jid,
                 })
             })?
@@ -730,8 +745,8 @@ impl Store {
     }
 
     /// Messages from others since a time that probably matter to me, oldest first.
-    pub fn catch_up(&self, chat: &str, since: i64) -> Result<Vec<Message>> {
-        self.list(chat, None, since - 1, 300, true)
+    pub fn catch_up(&self, chat: &str, since: i64, limit: u32) -> Result<Vec<Message>> {
+        self.list(chat, None, since - 1, limit, true)
     }
 
     /// One person's status updates from the last 24 hours, oldest first.
@@ -932,7 +947,7 @@ mod tests {
         s.add(c, &Message { text: "https://mine.example".into(), ..msg("mine", true, 8) }, false).unwrap();
         let since = s.unread_since(c, 5);
         assert_eq!(since, 2);
-        let ids: Vec<_> = s.catch_up(c, since).unwrap().into_iter().map(|m| m.id).collect();
+        let ids: Vec<_> = s.catch_up(c, since, 50).unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["me", "link", "file", "loved"]);
     }
 
@@ -1120,13 +1135,28 @@ mod tests {
         assert_eq!(s.lists().unwrap().len(), 1);
 
         s.add(a, &msg("late", false, 6), true).unwrap();
-        s.clear(a, true, 5).unwrap();
+        s.clear(a, true, true, 5).unwrap();
         assert_eq!((chat(a).unwrap().unread, s.messages(a, 9).unwrap()[0].id.as_str()), (1, "late"), "one that arrives meanwhile stays");
-        s.clear(a, false, 6).unwrap();
+        s.clear(a, false, false, 6).unwrap();
         assert_eq!((chat(a).unwrap().last.as_str(), s.messages(a, 9).unwrap().len()), ("", 0));
-        s.clear(a, true, 6).unwrap();
+        s.clear(a, true, true, 6).unwrap();
         assert!(chat(a).is_none());
         assert_eq!((chat(b).unwrap().unread, s.messages(b, 9).unwrap().len()), (1, 1));
+    }
+
+    #[test]
+    fn clearing_can_spare_starred_messages() {
+        let (s, _) = temp("starred");
+        let c = "7@s.whatsapp.net";
+        for id in ["a", "b"] {
+            s.add(c, &msg(id, false, 5), true).unwrap();
+        }
+        s.star(c, "a", true).unwrap();
+        s.clear(c, false, false, 9).unwrap();
+        assert_eq!(s.messages(c, 9).unwrap().len(), 1);
+        s.clear(c, false, true, 9).unwrap();
+        assert!(s.messages(c, 9).unwrap().is_empty());
+        assert!(s.chats().unwrap().iter().any(|chat| chat.jid == c), "the chat itself stays");
     }
 
     #[test]

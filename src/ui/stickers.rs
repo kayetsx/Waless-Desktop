@@ -9,7 +9,7 @@ use super::smooth::smooth;
 use super::{App, fill, note, picture, pill, row_style, to_end, write};
 use crate::giphy::{self, Gif};
 use crate::media::Pic;
-use crate::settings::data_dir;
+use crate::settings::root;
 use crate::store::Sticker;
 use crate::theme::Colors;
 use crate::tray;
@@ -98,7 +98,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<super::Msg> {
             let key = std::mem::take(&mut panel.words).trim().to_string();
             if !key.is_empty() {
                 app.settings.giphy = key;
-                if let Err(problem) = app.settings.save(&data_dir()) {
+                if let Err(problem) = app.settings.save(&root()) {
                     panel.about = format!("Could not save the key: {problem}");
                 }
                 return find(app, String::new());

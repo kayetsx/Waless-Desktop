@@ -87,7 +87,7 @@ pub fn update(app: &mut App, what: Do) -> Task<Msg> {
         return Task::none();
     }
     // Something covers the window, or there is nothing to work on yet.
-    if !app.linked || app.story.is_some() || app.viewer.is_some() || app.menu.is_some() || (app.actions.is_some() && !matches!(what, Do::Reply | Do::Forward | Do::Star)) {
+    if !app.linked || app.news || app.story.is_some() || app.viewer.is_some() || app.menu.is_some() || (app.actions.is_some() && !matches!(what, Do::Reply | Do::Forward | Do::Star)) {
         return Task::none();
     }
     match what {

@@ -6,7 +6,7 @@ use iced::widget::tooltip::Position;
 use super::fill;
 use super::keys::{KEYS, written};
 use super::icon::{self, icon, icon_button, labeled};
-use crate::settings::{Settings, data_dir};
+use crate::settings::{Settings, demo, root};
 use crate::theme::{self, Colors, Hex, ROLES, Theme, presets};
 
 const SWATCHES: [u32; 12] = [
@@ -41,6 +41,7 @@ pub enum Msg {
     AskLogOut(bool),
     /// Handled by the window.
     News,
+    AddAccount,
     /// Handled by the window, which owns the connection.
     LogOut,
 }
@@ -96,7 +97,7 @@ impl Page {
                 self.confirm = false;
                 store = false;
             }
-            Msg::News => store = false,
+            Msg::News | Msg::AddAccount => store = false,
             Msg::Notify(on) => settings.notify = on,
             Msg::Tray(on) => settings.tray = on,
             Msg::Size(step) => settings.size = settings.size.saturating_add_signed(step).clamp(80, 150),
@@ -105,7 +106,7 @@ impl Page {
         if !typing {
             self.hex = settings.theme.colors[self.role].into();
         }
-        if store && let Err(error) = settings.save(&data_dir()) {
+        if store && let Err(error) = settings.save(&root()) {
             self.notice = format!("Could not save settings: {error}");
         }
     }
@@ -182,10 +183,14 @@ impl Page {
         let mut account = column![text(account)].spacing(12);
         if self.confirm {
             account = account
-                .push(text("Log out? Your saved chats stay on this PC, and you will need to scan a new QR code."))
+                .push(text("Log out? Your saved chats stay on this PC, and you will need to link it again."))
                 .push(row![labeled(icon::LOG_OUT, "Log out", true, c, Msg::LogOut), labeled(icon::BACK, "Cancel", false, c, Msg::AskLogOut(false))].spacing(8));
         } else if online {
             account = account.push(labeled(icon::LOG_OUT, "Log out", false, c, Msg::AskLogOut(true)));
+        }
+
+        if !demo() {
+            account = account.push(labeled(icon::PLUS, "Add another account", false, c, Msg::AddAccount));
         }
 
         let shortcuts = column(KEYS.iter().map(|(name, modifiers, key, _)| {

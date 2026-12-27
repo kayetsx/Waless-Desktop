@@ -11,6 +11,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt};
 use whatsapp_rust::features::{CreateCommunityOptions, GroupHierarchy, MediaRetryResult, MediaReuploadRequest, SubgroupKind};
 use whatsapp_rust::download::{DownloadParams, MediaType};
+use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{AppStateResyncMode, ClearChatOptions, MediaDeletion, PinDuration, StarredMessages, StatusPrivacySetting, StatusSendOptions, WAPatchName, message_range, schemas};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
@@ -20,7 +21,7 @@ use whatsapp_rust::wacore_binary::jid::JidExt;
 
 use crate::giphy::{self, Gif};
 use crate::media::{File, Pic};
-use crate::settings::data_dir;
+use crate::settings::{data_dir, enter};
 use crate::store::{self, Kind, Message, NameSource, Reaction, Store};
 
 #[derive(Debug, Clone)]
@@ -28,6 +29,8 @@ pub enum Update {
     /// The connection thread is up and takes orders here.
     Ready(UnboundedSender<Order>),
     Qr(String),
+    /// The code to type on the phone, or why there is none.
+    Code(Result<String, String>),
     Online,
     Offline,
     /// Stored chats or messages changed.
@@ -112,6 +115,10 @@ pub enum Order {
     Audience,
     /// Post a status: words on a color, or a photo with the words as its caption.
     Post { text: String, color: u32, photo: Option<PathBuf> },
+    /// Ask for a code to type on the phone with this number.
+    Code(String),
+    /// End this connection, which is not linked yet.
+    Stop,
     LogOut,
 }
 
@@ -122,16 +129,19 @@ const FAVORITES: &str = "favorites known";
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
 
+/// Every thread in it works on the files of this account.
+fn runtime(account: u32) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || enter(account)).build()
+}
+
 /// Starts the connection. It ends when the window drops the stream's order sender.
-pub fn connect() -> impl Stream<Item = Update> {
+pub fn connect(account: u32) -> impl Stream<Item = Update> + use<> {
     let (updates, stream) = unbounded();
     let (orders, inbox) = unbounded();
     let _ = updates.unbounded_send(Update::Ready(orders));
     std::thread::spawn(move || {
-        let done = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
+        enter(account);
+        let done = runtime(account)
             .map_err(Problem::from)
             .and_then(|runtime| runtime.block_on(run(updates.clone(), inbox)));
         if let Err(problem) = done {
@@ -140,6 +150,19 @@ pub fn connect() -> impl Stream<Item = Update> {
         let _ = updates.unbounded_send(Update::Closed);
     });
     stream
+}
+
+/// Only the digits of a phone number, if it can be one that starts with a country code.
+pub fn phone_number(typed: &str) -> Result<String, &'static str> {
+    let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.strip_prefix("00").unwrap_or(&digits);
+    if digits.starts_with('0') {
+        return Err("Start with the country code instead of 0, for example 62812... instead of 0812...");
+    }
+    if !(7..=15).contains(&digits.len()) {
+        return Err("Type the whole number, with its country code.");
+    }
+    Ok(digits.into())
 }
 
 fn session_files() -> [PathBuf; 3] {
@@ -202,7 +225,7 @@ async fn run(updates: UnboundedSender<Update>, mut orders: UnboundedReceiver<Ord
     let store = Store::open(&data_dir())?;
     store.fail_unsent()?;
     // Nobody can see a status after a day.
-    empty(&store, store::STATUS, false, now() - 86_400)?;
+    empty(&store, store::STATUS, false, false, now() - 86_400)?;
     let (stop, mut stopped) = unbounded();
     let (pictures, wanted) = unbounded();
     let shared = Arc::new(Shared { store: Mutex::new(store), updates, stop, pictures, changed: AtomicBool::new(false) });
@@ -258,6 +281,7 @@ async fn run(updates: UnboundedSender<Update>, mut orders: UnboundedReceiver<Ord
                     let confirmed = matches!(report.deregistration, DeregistrationOutcome::Confirmed);
                     break Some(Update::LoggedOut { confirmed });
                 }
+                Some(Order::Stop) => break Some(Update::Stopped(String::new())),
                 Some(order) => obey(&shared, &client, order),
                 None => break None,
             },
@@ -422,7 +446,15 @@ fn obey(shared: &Arc<Shared>, client: &Arc<Client>, order: Order) {
                 shared.tell(Update::Posted(done));
             });
         }
-        Order::LogOut => {}
+        Order::Code(number) => {
+            tokio::spawn(async move {
+                // An older code would no longer work, but still keep the new one away.
+                client.cancel_pair_code().await;
+                // The answer, good or bad, also arrives as an event.
+                let _ = client.pair_with_code(PairCodeOptions { phone_number: number, display_os: Some("Windows".into()), ..Default::default() }).await;
+            });
+        }
+        Order::Stop | Order::LogOut => {}
     }
 }
 
@@ -510,7 +542,7 @@ async fn manage(shared: &Arc<Shared>, client: &Client, order: Order) -> Result<(
                 let options = ClearChatOptions::default().with_starred_messages(StarredMessages::Keep).with_media(MediaDeletion::Keep);
                 actions.clear_chat_with_options(&jid, options, range).await?;
             }
-            shared.change(|s| empty(s, &chat, delete, newest.map_or(0, |m| m.time)));
+            shared.change(|s| empty(s, &chat, delete, delete, newest.map_or(0, |m| m.time)));
         }
         Order::Message { chat, id, act } => {
             let jid = chat.parse::<Jid>()?;
@@ -562,11 +594,11 @@ async fn blocked(shared: &Shared, client: &Client) {
 }
 
 /// Removes a chat's messages up to a time, with their files.
-fn empty(store: &Store, chat: &str, delete: bool, upto: i64) -> rusqlite::Result<()> {
-    for id in store.pictured(chat, delete, upto)? {
+fn empty(store: &Store, chat: &str, delete: bool, starred: bool, upto: i64) -> rusqlite::Result<()> {
+    for id in store.pictured(chat, starred, upto)? {
         forget_files(chat, &id);
     }
-    store.together(|s| s.clear(chat, delete, upto))
+    store.together(|s| s.clear(chat, delete, starred, upto))
 }
 
 /// Read receipts to send together: one chat, one sender in a group, and their messages.
@@ -670,6 +702,7 @@ async fn fetch(shared: &Arc<Shared>, client: &Client, pic: Pic) {
                     let _ = std::fs::remove_file(&temp);
                     return Err(e);
                 }
+                crate::media::from_internet(&temp)?;
                 std::fs::rename(temp, path)?;
                 return Ok(None);
             }
@@ -1209,6 +1242,15 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
     };
     match event {
         Event::PairingQrCode(qr) => shared.tell(Update::Qr(qr.code.clone())),
+        Event::PairingCode(pair) => shared.tell(Update::Code(Ok(pair.code.clone()))),
+        Event::PairingCodeError(problem) => shared.tell(Update::Code(Err(match problem.rejection {
+            // The same answer for a wrong number and for asking too often.
+            Some(_) => "WhatsApp did not give a code. Check the number, or wait a few minutes and try again.".into(),
+            None => format!("Could not get a code: {}", problem.error),
+        }))),
+        Event::PairingCodeRefresh(_) => shared.tell(Update::Code(Err("That code no longer works. Get a new one.".into()))),
+        // Without `disconnected`, a code for the phone still works on this connection.
+        Event::PairingQrCodesExhausted(end) if !end.disconnected => {}
         Event::PairingQrCodesExhausted(_) => stop("The QR code expired. Ask for a new one."),
         Event::Connected(_) => {
             if let Some(me) = client.pn() {
@@ -1329,13 +1371,13 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
         }
         Event::DeleteChatUpdate(change) => {
             let chat = person(client, &change.jid).await;
-            let upto = change.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map_or(change.timestamp.as_secs(), muted_until);
-            shared.change(|s| empty(s, &chat, true, upto));
+            let upto = covers(change.action.message_range.as_option(), change.timestamp.as_secs());
+            shared.change(|s| empty(s, &chat, true, true, upto));
         }
         Event::ClearChatUpdate(change) => {
             let chat = person(client, &change.jid).await;
-            let upto = change.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map_or(change.timestamp.as_secs(), muted_until);
-            shared.change(|s| empty(s, &chat, false, upto));
+            let upto = covers(change.action.message_range.as_option(), change.timestamp.as_secs());
+            shared.change(|s| empty(s, &chat, false, change.delete_starred, upto));
         }
         Event::ArchiveUpdate(change) => {
             let chat = person(client, &change.jid).await;
@@ -1424,7 +1466,18 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
     if let Some((id, Some(text))) = correction(message) {
         let edited = message.get_base_message().protocol_message.as_option().and_then(|change| change.edited_message.as_option());
         let text = mentions(shared, client, edited.unwrap_or(message), text).await;
-        shared.change(|s| s.rewrite(&chat, id, mine, &sender, &text));
+        let caption = edited.and_then(|m| m.get_caption());
+        shared.change(|s| {
+            s.together(|s| {
+                // Forwarding sends the stored message, so its caption has to follow.
+                if s.rewrite(&chat, id, mine, &sender, &text)?
+                    && let Some(media) = s.media(&chat, id).and_then(|m| recaption(&m, caption))
+                {
+                    s.set_media(&chat, id, &media)?;
+                }
+                Ok(())
+            })
+        });
         return;
     }
     let Some(text) = describe(message) else { return };
@@ -1440,7 +1493,7 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
         status: store::SENT,
         kind,
         media,
-        to_me: to_me(client, message),
+        to_me: to_me(&[client.pn(), client.lid()], message),
         ..Default::default()
     };
     let saved = shared.change(|s| {
@@ -1568,7 +1621,7 @@ async fn old_message(shared: &Shared, client: &Client, m: &wa::WebMessageInfo, c
         media,
         starred: m.starred == Some(true),
         reactions,
-        to_me: to_me(client, message),
+        to_me: to_me(&[client.pn(), client.lid()], message),
         ..Default::default()
     })
 }
@@ -1585,18 +1638,10 @@ async fn mentions(shared: &Shared, client: &Client, message: &wa::Message, mut t
     text
 }
 
-/// Can be looked at only once, so it stays on the phone.
-fn once(message: &wa::Message) -> bool {
-    let base = message.get_base_message();
-    message.is_view_once()
-        || base.image_message.as_option().is_some_and(|i| i.view_once == Some(true))
-        || base.video_message.as_option().is_some_and(|v| v.view_once == Some(true))
-}
-
 /// What is needed to download the picture later. View-once pictures stay on the phone.
 fn picture(message: &wa::Message) -> (Kind, Option<Vec<u8>>) {
     let base = message.get_base_message();
-    let kind = if once(message) {
+    let kind = if message.is_view_once() {
         return (Kind::Text, None);
     } else if base.sticker_message.is_set() {
         Kind::Sticker
@@ -1624,6 +1669,27 @@ fn correction(message: &wa::Message) -> Option<(&str, Option<String>)> {
     }
 }
 
+/// A stored photo, video or document with another caption.
+fn recaption(media: &[u8], caption: Option<&str>) -> Option<Vec<u8>> {
+    let mut message = wa::Message::decode_from_slice(media).ok()?;
+    let caption = caption.map(String::from);
+    if let Some(photo) = message.image_message.as_option_mut() {
+        photo.caption = caption;
+    } else if let Some(video) = message.video_message.as_option_mut() {
+        video.caption = caption;
+    } else if let Some(document) = message.document_message.as_option_mut() {
+        document.caption = caption;
+    } else {
+        return None;
+    }
+    Some(message.encode_to_vec())
+}
+
+/// The name its sender gave a stored document.
+pub fn file_name(media: &[u8]) -> Option<String> {
+    wa::Message::decode_from_slice(media).ok()?.document_message.as_option()?.file_name.clone()
+}
+
 /// The ending of a document or sound that Waless may open.
 fn ending(base: &wa::Message) -> Option<&'static str> {
     if let Some(document) = base.document_message.as_option() {
@@ -1632,10 +1698,14 @@ fn ending(base: &wa::Message) -> Option<&'static str> {
     base.audio_message.as_option().and_then(|sound| crate::media::known_ending(None, sound.mimetype.as_deref()))
 }
 
-/// Whether a message mentions me or answers one of mine.
-fn to_me(client: &Client, message: &wa::Message) -> bool {
+/// Up to when a chat was cleared on my phone: its last message then, or the moment it happened.
+fn covers(range: Option<&wa::sync_action_value::SyncActionMessageRange>, at: i64) -> i64 {
+    range.and_then(|r| r.last_message_timestamp).map_or(at, muted_until)
+}
+
+/// Whether a message mentions me or answers one of mine. WhatsApp knows me by a number and a hidden id.
+fn to_me(me: &[Option<Jid>], message: &wa::Message) -> bool {
     let Some(context) = message.context_info() else { return false };
-    let me = [client.pn(), client.lid()];
     let mine = |jid: &str| jid.parse::<Jid>().is_ok_and(|jid| me.iter().flatten().any(|me| me.user == jid.user && me.server == jid.server));
     context.mentioned_jid.iter().any(|jid| mine(jid)) || (context.quoted_message.is_set() && context.participant.as_deref().is_some_and(mine))
 }
@@ -1653,9 +1723,9 @@ fn describe(message: &wa::Message) -> Option<String> {
     let named = |face: &str, name: &Option<String>, other: &str| format!("{face} {}", name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(other));
     let polls = [&m.poll_creation_message, &m.poll_creation_message_v2, &m.poll_creation_message_v3];
     let name;
-    let kind = if once(message) && m.image_message.is_set() {
+    let kind = if message.is_view_once() && m.image_message.is_set() {
         "📷 View-once photo"
-    } else if once(message) && m.video_message.is_set() {
+    } else if message.is_view_once() && m.video_message.is_set() {
         "🎬 View-once video"
     } else if m.image_message.is_set() {
         "📷 Photo"
@@ -1845,6 +1915,61 @@ mod tests {
         let props = linked_as();
         assert_eq!(props.os.as_deref(), Some("Waless"));
         assert_eq!(props.platform_type, Some(wa::device_props::PlatformType::DESKTOP));
+    }
+
+    #[test]
+    fn phone_numbers_need_a_country_code() {
+        assert_eq!(phone_number(" +62 812-3456-7890").as_deref(), Ok("6281234567890"));
+        assert_eq!(phone_number("0062 812 3456 7890").as_deref(), Ok("6281234567890"));
+        assert!(["", "0812 3456 7890", "62 81", "1234567890123456"].iter().all(|n| phone_number(n).is_err()));
+    }
+
+    #[test]
+    fn a_connection_never_leaves_its_folder() {
+        use crate::settings::folder;
+        let runtime = runtime(3).unwrap();
+        let (task, blocking) = runtime.block_on(async { (tokio::spawn(async { data_dir() }).await.unwrap(), tokio::task::spawn_blocking(data_dir).await.unwrap()) });
+        assert_eq!((task, blocking), (folder(3), folder(3)));
+        assert_eq!(data_dir(), folder(0));
+    }
+
+    #[test]
+    fn knows_when_a_message_is_for_me() {
+        let me = ["628123:7@s.whatsapp.net", "9988@lid"].map(|jid| jid.parse::<Jid>().ok());
+        let mut m = wa::Message::text("x");
+        assert!(!to_me(&me, &m));
+        let body = m.extended_text_message.get_or_insert_default();
+        body.context_info.get_or_insert_default().mentioned_jid = vec!["1@lid".into(), "628124@s.whatsapp.net".into()];
+        assert!(!to_me(&me, &m));
+        for jid in ["9988@lid", "628123@s.whatsapp.net"] {
+            m.extended_text_message.get_or_insert_default().context_info.get_or_insert_default().mentioned_jid = vec![jid.into()];
+            assert!(to_me(&me, &m), "{jid}");
+        }
+        let context = m.extended_text_message.get_or_insert_default().context_info.get_or_insert_default();
+        context.mentioned_jid.clear();
+        context.participant = Some("9988@lid".into());
+        assert!(!to_me(&me, &m), "nothing is quoted");
+        *m.extended_text_message.get_or_insert_default().context_info.get_or_insert_default().quoted_message.get_or_insert_default() = wa::Message::text("mine");
+        assert!(to_me(&me, &m));
+    }
+
+    #[test]
+    fn a_cleared_chat_ends_at_its_last_message() {
+        let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+        assert_eq!((covers(None, 50), covers(Some(&range), 50)), (50, 50));
+        range.last_message_timestamp = Some(40);
+        assert_eq!(covers(Some(&range), 50), 40);
+        range.last_message_timestamp = Some(1_700_000_000_123);
+        assert_eq!(covers(Some(&range), 50), 1_700_000_000);
+    }
+
+    #[test]
+    fn an_edited_caption_is_what_gets_forwarded() {
+        let mut m = wa::Message::default();
+        m.image_message.get_or_insert_default().caption = Some("Meet at 7".into());
+        let again = wa::Message::decode_from_slice(&recaption(&m.encode_to_vec(), Some("Meet at 8")).unwrap()).unwrap();
+        assert_eq!(again.get_caption(), Some("Meet at 8"));
+        assert!(recaption(&wa::Message::text("hi").encode_to_vec(), Some("x")).is_none());
     }
 
     #[test]

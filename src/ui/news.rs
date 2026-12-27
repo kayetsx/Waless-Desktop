@@ -11,13 +11,14 @@ use crate::theme::Colors;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Written anew for every version.
-const NEWS: [(char, &str, &str); 6] = [
+const NEWS: [(char, &str, &str); 7] = [
+    (icon::PERSON, "Several accounts", "Add another WhatsApp account in Settings, under Account. All of them stay connected, and you switch at the bottom left."),
+    (icon::PHONE, "Link with a phone number", "No camera needed: type your number here, then type the code on your phone."),
     (icon::WAITING, "Waiting for me", "The Waiting filter shows who still needs an answer from you, and who has not answered you. Right-click a chat and choose No answer needed to take it out."),
     (icon::CATCH_UP, "Group catch-up", "A busy group offers to show only messages that mention or answer you, have a link, a file or a poll, or got 3 or more reactions."),
     (icon::PLUS, "Attach menu", "Send documents, photos, videos, audio, contacts and polls, or take a photo with the Camera app."),
-    (icon::DOCUMENT, "Open files", "Documents, audio and voice messages that arrive from now on open right from the chat."),
+    (icon::DOCUMENT, "Open files", "Documents, audio and voice messages that arrive from now on open right from the chat. Windows treats them as downloads."),
     (icon::KEYS, "Easier typing", "Open a chat and start typing. What could not be sent comes back to the message box."),
-    (icon::READ, "Safer and lighter", "Fewer messages to WhatsApp when you open a full chat, less memory in chats with many photos, and separate chats for each account."),
 ];
 
 pub fn view<'a>(c: Colors) -> Element<'a, Msg> {
