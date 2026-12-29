@@ -17,6 +17,8 @@ pub struct Settings {
     /// Interface size in percent.
     pub size: u16,
     pub notify: bool,
+    /// The name of the file I chose as the sound of a new message; empty for the one of Windows.
+    pub sound: String,
     /// Closing the window leaves Waless running beside the clock.
     pub tray: bool,
     /// My own key for searching GIFs on GIPHY; empty until I add one.
@@ -33,7 +35,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, tray: true, giphy: String::new(), seen: String::new(), replies: Vec::new(), focus: 0, blur: false }
+        Self { theme: presets()[1].clone(), saved: Vec::new(), size: 100, notify: true, sound: String::new(), tray: true, giphy: String::new(), seen: String::new(), replies: Vec::new(), focus: 0, blur: false }
     }
 }
 

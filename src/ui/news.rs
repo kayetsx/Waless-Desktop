@@ -11,7 +11,8 @@ use crate::theme::Colors;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Written anew for every version.
-const NEWS: [(char, &str, &str); 3] = [
+const NEWS: [(char, &str, &str); 4] = [
+    (icon::AUDIO, "Your own message sound", "Choose an MP3, WAV or WMA file in Settings, under Notifications and privacy."),
     (icon::BELL, "New messages make a sound", "Waless now plays the message sound itself, so you hear it even when notifications are turned off in Windows."),
     (icon::READ, "Missed messages arrive right away", "After Waless was closed, a status update could hold up every message behind it for over a minute. That no longer happens."),
     (icon::TICK, "Quits faster", "The window goes away at once, and Waless no longer waits for photos that are still downloading."),

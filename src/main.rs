@@ -4,6 +4,7 @@ mod giphy;
 mod logo;
 mod media;
 mod settings;
+mod sound;
 mod store;
 mod theme;
 mod tray;

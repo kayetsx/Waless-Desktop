@@ -11,7 +11,7 @@ use super::veil::veil;
 use super::{App, Msg, fill, local, one_line, row_style, when};
 use crate::store::Reminder;
 use crate::theme::Colors;
-use crate::tray;
+use crate::{sound, tray};
 
 /// Messages that came in while nothing but favorites could notify me.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +62,9 @@ impl App {
             Some(me) if self.faces.len() > 1 => format!("{title} ({me})"),
             _ => title,
         };
+        if tray::ready() {
+            sound::play(&self.settings.sound);
+        }
         tray::notify(&title, body, Some((self.id, chat, message)));
     }
 

@@ -1150,6 +1150,13 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if matches!(msg, settings::Msg::AddAccount) {
                 return Task::done(Msg::NewAccount);
             }
+            if matches!(msg, settings::Msg::PickSound) {
+                // The picker blocks, so it gets a thread of its own.
+                let (tx, rx) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || tx.send(tray::pick(tray::SOUND)));
+                // Closing the picker keeps the sound as it is.
+                return Task::future(rx).then(|file| file.ok().flatten().map_or_else(Task::none, |file| Task::done(Msg::Settings(settings::Msg::Sound(Some(file))))));
+            }
             if let settings::Msg::AccountTheme(theme) = &msg {
                 let done = app.store.set_theme("", theme.as_deref());
                 app.stored(done);
@@ -2659,6 +2666,8 @@ mod tests {
         let _ = update(&mut app, Msg::ShowSettings);
         let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -760.0 } });
         hand.act(&mut app, input, &[wheel]);
+        app.settings.sound = "A long name of a ding that I chose myself.mp3".into();
+        hand.act(&mut app, input, &[]);
         // Linking another account with a phone number.
         app.page = None;
         app.linked = false;

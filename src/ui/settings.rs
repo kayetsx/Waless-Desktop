@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use iced::widget::{button, checkbox, column, container, row, scrollable, slider, space, text, text_input};
 use iced::{Border, Center, Element, Fill};
 
@@ -7,6 +9,7 @@ use super::fill;
 use super::keys::{KEYS, written};
 use super::icon::{self, icon, icon_button, labeled};
 use crate::settings::{Settings, demo, root};
+use crate::sound;
 use crate::theme::{self, Colors, Hex, ROLES, Theme, presets};
 
 const SWATCHES: [u32; 12] = [
@@ -21,6 +24,7 @@ pub struct Page {
     /// A quick reply being written.
     reply: (String, String),
     reply_notice: &'static str,
+    sound_notice: &'static str,
     notice: String,
     /// Log out was pressed once and waits for a second press.
     confirm: bool,
@@ -40,6 +44,11 @@ pub enum Msg {
     Reset,
     Size(i16),
     Notify(bool),
+    /// Handled by the window, which answers with `Sound`.
+    PickSound,
+    /// The file I picked, or nothing for the sound of Windows.
+    Sound(Option<PathBuf>),
+    PlaySound,
     Tray(bool),
     AskLogOut(bool),
     /// Handled by the window.
@@ -66,7 +75,7 @@ impl Msg {
 
 impl Page {
     pub fn new(settings: &Settings) -> Self {
-        Self { role: 3, hex: settings.theme.colors[3].into(), name: String::new(), reply: Default::default(), reply_notice: "", notice: String::new(), confirm: false }
+        Self { role: 3, hex: settings.theme.colors[3].into(), name: String::new(), reply: Default::default(), reply_notice: "", sound_notice: "", notice: String::new(), confirm: false }
     }
 
     pub fn update(&mut self, settings: &mut Settings, msg: Msg) {
@@ -125,6 +134,19 @@ impl Page {
             Msg::DeleteReply(name) => settings.replies.retain(|(n, _)| *n != name),
             Msg::Blur(on) => settings.blur = on,
             Msg::Notify(on) => settings.notify = on,
+            Msg::PickSound => store = false,
+            Msg::PlaySound => {
+                sound::play(&settings.sound);
+                store = false;
+            }
+            Msg::Sound(None) => (settings.sound, self.sound_notice) = (String::new(), ""),
+            Msg::Sound(Some(file)) => match sound::keep(&file, &root()) {
+                Ok(name) => {
+                    (settings.sound, self.sound_notice) = (name, "");
+                    sound::play(&settings.sound);
+                }
+                Err(why) => (self.sound_notice, store) = (why, false),
+            },
             Msg::Tray(on) => settings.tray = on,
             Msg::Size(step) => settings.size = settings.size.saturating_add_signed(step).clamp(80, 150),
         }
@@ -199,8 +221,20 @@ impl Page {
         .spacing(8)
         .align_y(Center);
 
+        let own = !s.sound.is_empty();
+        let ding = row![
+            super::one_line(format!("Sound: {}", if own { &s.sound } else { "Windows message sound" }), 14.0),
+            icon_button(icon::PLAY, "Play it", false, c, Position::Top, Msg::PlaySound),
+            labeled(icon::AUDIO, "Choose sound", false, c, Msg::PickSound),
+        ]
+        .push(own.then(|| labeled(icon::UNDO, "Use Windows sound", false, c, Msg::Sound(None))))
+        .spacing(8)
+        .align_y(Center);
+
         let background = column![
             checkbox(s.notify).label("Show a notification for new messages").on_toggle(Msg::Notify),
+            ding,
+            text(if self.sound_notice.is_empty() { "MP3, WAV or WMA. Only the first 10 seconds play." } else { self.sound_notice }).size(13),
             checkbox(s.tray).label("Keep running beside the clock when I close the window").on_toggle(Msg::Tray),
             text("Muted and archived chats stay quiet.").size(13),
             checkbox(s.blur).label("Blur names, photos and messages until I point at them").on_toggle(Msg::Blur),

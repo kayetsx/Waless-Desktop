@@ -9,7 +9,6 @@ use std::sync::{Mutex, OnceLock};
 use futures::Stream;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_NOSTOP};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
@@ -43,7 +42,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// The chat the notification on screen is about.
 static SUBJECT: Mutex<Option<Subject>> = Mutex::new(None);
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
@@ -161,20 +160,11 @@ pub fn remove() {
     }
 }
 
-/// The sound Windows has for chat messages. Played here, because Windows stays silent
-/// along with the notification when those are turned off for the whole PC.
-fn chime() -> bool {
-    // SAFETY: the name is zero-ended, and Windows looks it up before the call returns.
-    unsafe { PlaySoundW(wide("Notification.IM").as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP) != 0 }
-}
-
+/// Without a sound: `sound::play` makes it.
 pub fn notify(title: &str, body: &str, chat: Option<Subject>) {
     let window = WINDOW.load(Ordering::Acquire) as HWND;
     if window.is_null() {
         return;
-    }
-    if chat.is_some() {
-        chime();
     }
     *SUBJECT.lock().unwrap_or_else(|e| e.into_inner()) = chat;
     let mut note = data(window);
@@ -391,7 +381,10 @@ pub fn camera() -> Option<PathBuf> {
     None
 }
 
-/// Asks for a photo. Blocks until the picker closes.
+/// What `pick` offers for the sound of a new message.
+pub const SOUND: (&str, &str) = ("Sounds\0*.mp3;*.wav;*.wma\0", "Choose a sound");
+
+/// Asks for a file. Blocks until the picker closes.
 pub fn pick((filter, title): (&str, &str)) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let (filter, title) = (wide(filter), wide(title));
