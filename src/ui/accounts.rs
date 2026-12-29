@@ -2,7 +2,7 @@
 //! drafts and connection, so nothing of one account can end up in another.
 
 use futures::StreamExt;
-use iced::{Element, Subscription, Task, Theme};
+use iced::{Element, Subscription, Task, Theme, window};
 
 use super::{App, Face, Filter, Link, Msg as Inner, Tab, menu, news, quit, to_end};
 use crate::settings::{self, Settings, demo, enter, folder, root};
@@ -212,7 +212,8 @@ impl Shell {
             app.closing = true;
             app.orders = None; // ends the connection, which answers with Closed
         }
-        Task::none()
+        // Saving takes a few seconds, and nobody needs to watch.
+        window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden))
     }
 }
 

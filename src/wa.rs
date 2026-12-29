@@ -147,7 +147,12 @@ pub fn connect(account: u32) -> impl Stream<Item = Update> + use<> {
         enter(account);
         let done = runtime(account)
             .map_err(Problem::from)
-            .and_then(|runtime| runtime.block_on(run(updates.clone(), inbox)));
+            .and_then(|runtime| {
+                let done = runtime.block_on(run(updates.clone(), inbox));
+                // Dropping it would wait for photos that are still downloading, up to 20 seconds.
+                runtime.shutdown_timeout(Duration::from_secs(1));
+                done
+            });
         if let Err(problem) = done {
             let _ = updates.unbounded_send(Update::Stopped(format!("Could not connect: {problem}")));
         }
@@ -1440,6 +1445,12 @@ async fn person_text(client: &Client, jid: &str) -> Option<String> {
     if jid.is_group() || jid.is_pn() || jid.is_lid() { Some(person(client, &jid).await) } else { None }
 }
 
+/// A group whose name WhatsApp has to tell. The library also calls the status feed a group,
+/// but asking about that is never answered.
+fn unnamed(store: &Store, jid: &Jid, chat: &str) -> bool {
+    jid.is_group() && !store.has_chat_name(chat)
+}
+
 async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Message, info: &MessageInfo) {
     let source = &info.source;
     let status = source.chat.to_string() == store::STATUS;
@@ -1519,12 +1530,13 @@ async fn on_message(shared: &Arc<Shared>, client: &Arc<Client>, message: &wa::Me
             if let Some(media) = row.media.as_ref().filter(|_| kind == Kind::Sticker && !status) {
                 keep_sticker(s, media, row.time)?;
             }
-            Ok((new, source.is_group && !s.has_chat_name(&chat)))
+            Ok((new, unnamed(s, &source.chat, &chat)))
         })
     });
     let Some((new, unnamed)) = saved else { return };
     if unnamed
-        && let Ok(group) = client.groups().fetch_metadata(&source.chat).await
+        // Bounded, because every later message waits for this answer.
+        && let Ok(Ok(group)) = tokio::time::timeout(Duration::from_secs(5), client.groups().fetch_metadata(&source.chat)).await
     {
         shared.change(|s| s.set_chat(&chat, group.subject.as_deref(), None));
     }
@@ -1841,6 +1853,20 @@ mod tests {
         assert!(who(Some(Mode::DENY_LIST), &["55@lid"]).is_err());
         assert!(who(Some(Mode::CLOSE_FRIENDS), &["1"]).is_err());
         assert!(who(None, &["1"]).is_err());
+    }
+
+    #[test]
+    fn only_real_groups_are_asked_for_their_name() {
+        let dir = std::env::temp_dir().join(format!("waless-unnamed-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let asks = |jid: &str| unnamed(&store, &jid.parse().unwrap(), jid);
+        assert!(!asks(store::STATUS)); // held up every message for 75 seconds
+        assert!(!asks("1@s.whatsapp.net"));
+        assert!(asks("1-2@g.us"));
+        store.set_chat("1-2@g.us", Some("Family"), None).unwrap();
+        assert!(!asks("1-2@g.us"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

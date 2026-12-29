@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use futures::Stream;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_NOSTOP};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
@@ -160,15 +161,25 @@ pub fn remove() {
     }
 }
 
+/// The sound Windows has for chat messages. Played here, because Windows stays silent
+/// along with the notification when those are turned off for the whole PC.
+fn chime() -> bool {
+    // SAFETY: the name is zero-ended, and Windows looks it up before the call returns.
+    unsafe { PlaySoundW(wide("Notification.IM").as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP) != 0 }
+}
+
 pub fn notify(title: &str, body: &str, chat: Option<Subject>) {
     let window = WINDOW.load(Ordering::Acquire) as HWND;
     if window.is_null() {
         return;
     }
+    if chat.is_some() {
+        chime();
+    }
     *SUBJECT.lock().unwrap_or_else(|e| e.into_inner()) = chat;
     let mut note = data(window);
     note.uFlags = NIF_INFO;
-    note.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
+    note.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
     put(&mut note.szInfoTitle, title);
     // An empty text would remove the notification instead.
     put(&mut note.szInfo, if body.trim().is_empty() { "New message" } else { body });
